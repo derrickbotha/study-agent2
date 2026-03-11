@@ -1,139 +1,333 @@
 /**
- * Web Researcher Agent
+ * Web Researcher Agent v2
  *
- * Uses Perplexity Sonar Pro to search academic sources and return
- * markdown-formatted research with citations.
+ * Multi-source parallel academic research:
+ * 1. Perplexity Sonar Pro   — primary AI-powered search
+ * 2. CrossRef               — DOI metadata, journal articles
+ * 3. arXiv                  — preprints (STEM/CS)
+ * 4. DOAJ                   — open access journals
  *
- * Falls back to a hybrid HTTP scraper (axios + cheerio) for specific URLs
- * when Perplexity returns insufficient sources.
+ * All sources run concurrently via Promise.allSettled().
+ * Sources are normalised to a standard Paper object.
  */
 
 import axios from 'axios'
 import * as cheerio from 'cheerio'
 
-const PERPLEXITY_API = 'https://api.perplexity.ai/chat/completions'
+const PERPLEXITY_API  = 'https://api.perplexity.ai/chat/completions'
+const CROSSREF_API    = 'https://api.crossref.org/works'
+const ARXIV_API       = 'https://export.arxiv.org/api/query'
+const DOAJ_API        = 'https://doaj.org/api/search/articles'
 
-/**
- * Run an academic research search via Perplexity Sonar Pro.
- *
- * @param {object} opts
- * @param {string} opts.topic          - Assignment topic / brief summary
- * @param {string} opts.subject        - Academic subject
- * @param {string} opts.academicLevel  - e.g. 'Graduate'
- * @param {string} opts.citationStyle  - 'Harvard' | 'APA' | 'MLA' etc.
- * @param {number} opts.sourceCount    - How many sources to gather (default 8)
- * @param {function} opts.log
- * @returns {{ markdown: string, sources: object[], rawResponse: string }}
- */
-export async function researchTopic({ topic, subject, academicLevel, citationStyle = 'Harvard', sourceCount = 8, log }) {
+// ─── Depth config by academic level ──────────────────────────────────────────
+const DEPTH_CONFIG = {
+  'High School':        { sourceCount: 5,  perplexity_count: 5 },
+  'Undergraduate 1-2':  { sourceCount: 10, perplexity_count: 8 },
+  'Undergraduate 3-4':  { sourceCount: 15, perplexity_count: 10 },
+  'Graduate':           { sourceCount: 25, perplexity_count: 15 },
+  'PhD':                { sourceCount: 40, perplexity_count: 20 },
+}
 
-  log(`Running Perplexity Sonar search for: "${topic.slice(0, 80)}…"`)
+// ─── Perplexity search ────────────────────────────────────────────────────────
+async function searchPerplexity({ topic, subject, academicLevel, citationStyle, sourceCount, log }) {
+  if (!process.env.PERPLEXITY_API_KEY) {
+    log('PERPLEXITY_API_KEY not set — skipping Perplexity search.')
+    return { markdown: '', sources: [] }
+  }
+
+  const config = DEPTH_CONFIG[academicLevel] || DEPTH_CONFIG['Undergraduate 3-4']
+  const count  = Math.max(sourceCount, config.perplexity_count)
 
   const systemPrompt = `You are an expert academic research assistant specialising in ${subject}.
-Your role is to find and summarise high-quality, peer-reviewed academic sources relevant to the given topic.
-Return results in structured markdown with clear headings, source citations in ${citationStyle} format,
-and a "References" section at the end listing all sources with authors, year, title, and publisher.
-Prioritise journals, conference papers, and reputable textbooks published after 2010.`
+Find high-quality, peer-reviewed academic sources. Return results in structured markdown with ${citationStyle} citations.
+Prioritise journals, conference papers, and reputable textbooks published after 2015.`
 
-  const userPrompt = `Find ${sourceCount} high-quality academic sources for this ${academicLevel}-level ${subject} assignment:
+  const userPrompt = `Find ${count} high-quality academic sources for this ${academicLevel}-level ${subject} assignment:
 
 TOPIC: ${topic}
 
 For each source provide:
-1. A brief summary (2-3 sentences) of the key argument or findings
-2. How it relates to the assignment topic
+1. Brief summary (2-3 sentences) of key argument/findings
+2. How it relates to the topic
 3. Full ${citationStyle} citation
 
 End with a complete References section.`
 
-  try {
-    const response = await axios.post(
-      PERPLEXITY_API,
-      {
-        model:  'llama-3.1-sonar-large-128k-online',
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user',   content: userPrompt },
-        ],
-        max_tokens:   4096,
-        temperature:  0.2,
-        return_citations: true,
+  const response = await axios.post(
+    PERPLEXITY_API,
+    {
+      model: 'llama-3.1-sonar-large-128k-online',
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user',   content: userPrompt },
+      ],
+      max_tokens:       6000,
+      temperature:      0.2,
+      return_citations: true,
+    },
+    {
+      headers: {
+        'Authorization': `Bearer ${process.env.PERPLEXITY_API_KEY}`,
+        'Content-Type':  'application/json',
       },
-      {
-        headers: {
-          'Authorization': `Bearer ${process.env.PERPLEXITY_API_KEY}`,
-          'Content-Type':  'application/json',
+      timeout: 60000,
+    }
+  )
+
+  const content   = response.data.choices?.[0]?.message?.content || ''
+  const citations = response.data.citations || []
+
+  const sources = citations.map((url, i) => ({
+    title:          `Source ${i + 1}`,
+    authors:        [],
+    year:           null,
+    journal:        '',
+    doi:            null,
+    url,
+    abstract:       '',
+    source_type:    'web',
+    access_method:  'WEB_SOURCE',
+    citation_apa:   url,
+    _source_agent:  'perplexity',
+  }))
+
+  return { markdown: content, sources }
+}
+
+// ─── CrossRef search ──────────────────────────────────────────────────────────
+async function searchCrossRef(queries, log) {
+  const papers = []
+  for (const query of queries.slice(0, 3)) {
+    try {
+      const resp = await axios.get(CROSSREF_API, {
+        params: {
+          query,
+          rows:   10,
+          select: 'DOI,title,author,published-print,container-title,abstract,URL,is-referenced-by-count',
+          filter: 'type:journal-article',
+          sort:   'relevance',
+          mailto: 'agent@scholarassistant.ai',
         },
-        timeout: 60000,
+        timeout: 20000,
+      })
+
+      const items = resp.data?.message?.items || []
+      for (const item of items) {
+        const authors = (item.author || []).map(a => {
+          const family = a.family || ''
+          const given  = a.given  || ''
+          return family ? (given ? `${family}, ${given[0]}.` : family) : ''
+        }).filter(Boolean)
+
+        const yearData = item['published-print'] || item['published-online'] || {}
+        const year     = yearData['date-parts']?.[0]?.[0] || null
+
+        papers.push({
+          title:         (item.title || ['Untitled'])[0],
+          authors,
+          year,
+          journal:       (item['container-title'] || [''])[0],
+          doi:           item.DOI || null,
+          url:           item.URL || null,
+          abstract:      (item.abstract || '').replace(/<[^>]+>/g, '').slice(0, 500),
+          source_type:   'journal',
+          access_method: 'OPEN_ACCESS',
+          citation_count: item['is-referenced-by-count'] || 0,
+          _source_agent: 'crossref',
+        })
       }
-    )
+    } catch (err) {
+      log(`CrossRef search warning (${query.slice(0, 30)}): ${err.message}`)
+    }
+    await new Promise(r => setTimeout(r, 300)) // polite delay
+  }
+  return papers
+}
 
-    const content  = response.data.choices?.[0]?.message?.content || ''
-    const citations = response.data.citations || []
+// ─── arXiv search ─────────────────────────────────────────────────────────────
+async function searchArxiv(queries, log) {
+  const papers = []
+  for (const query of queries.slice(0, 2)) {
+    try {
+      const resp = await axios.get(ARXIV_API, {
+        params: {
+          search_query: `all:${query}`,
+          max_results:  6,
+          sortBy:       'relevance',
+          sortOrder:    'descending',
+        },
+        timeout: 20000,
+      })
 
-    log(`Perplexity returned ${content.length} chars, ${citations.length} citations.`)
+      // Parse Atom XML
+      const $ = cheerio.load(resp.data, { xmlMode: true })
+      $('entry').each((_, el) => {
+        const title    = $('title', el).first().text().trim().replace(/\s+/g, ' ')
+        const abstract = $('summary', el).first().text().trim().slice(0, 400)
+        const id       = $('id', el).first().text().trim()
+        const year     = parseInt($('published', el).first().text().trim().slice(0, 4)) || null
 
-    // Parse sources from the response
-    const sources = citations.map((url, i) => ({
-      index: i + 1,
-      url,
-      title: `Source ${i + 1}`,  // Perplexity returns URLs, not full metadata
-    }))
+        const authors = []
+        $('author name', el).each((_, a) => {
+          const name = $(a).text().trim()
+          const parts = name.split(' ')
+          if (parts.length > 1) authors.push(`${parts[parts.length - 1]}, ${parts[0][0]}.`)
+          else if (name) authors.push(name)
+        })
 
-    return { markdown: content, sources, rawResponse: content }
+        // Check for DOI link
+        let doi = null
+        $('link', el).each((_, l) => {
+          const href = $(l).attr('href') || ''
+          if (href.includes('doi.org/')) doi = href.split('doi.org/')[1]
+        })
 
-  } catch (err) {
-    log(`Perplexity API error: ${err.message}. Falling back to HTTP scraper.`)
+        if (title) papers.push({
+          title, authors, year, abstract, doi, url: id,
+          journal:       'arXiv Preprint',
+          source_type:   'preprint',
+          access_method: 'OPEN_ACCESS',
+          _source_agent: 'arxiv',
+        })
+      })
+    } catch (err) {
+      log(`arXiv search warning (${query.slice(0, 30)}): ${err.message}`)
+    }
+  }
+  return papers
+}
 
-    // ─── Fallback: HTTP scraping ──────────────────────────────────
-    return httpResearchFallback({ topic, subject, log })
+// ─── DOAJ search ──────────────────────────────────────────────────────────────
+async function searchDOAJ(queries, log) {
+  const papers = []
+  for (const query of queries.slice(0, 2)) {
+    try {
+      const resp = await axios.get(DOAJ_API, {
+        params: { q: query, pageSize: 6 },
+        timeout: 20000,
+      })
+
+      const results = resp.data?.results || []
+      for (const r of results) {
+        const bib = r.bibjson || {}
+        const authors = (bib.author || []).map(a => a.name).filter(Boolean)
+
+        let doi = null
+        for (const ident of (bib.identifier || [])) {
+          if (ident.type === 'doi') doi = ident.id
+        }
+        let url = null
+        for (const lnk of (bib.link || [])) {
+          if (lnk.type === 'fulltext') url = lnk.url
+        }
+
+        const year = bib.year ? parseInt(bib.year) : null
+        papers.push({
+          title:         bib.title || 'Untitled',
+          authors,
+          year,
+          journal:       bib.journal?.title || '',
+          doi,
+          url,
+          abstract:      (bib.abstract || '').slice(0, 400),
+          source_type:   'journal',
+          access_method: 'OPEN_ACCESS',
+          _source_agent: 'doaj',
+        })
+      }
+    } catch (err) {
+      log(`DOAJ search warning (${query.slice(0, 30)}): ${err.message}`)
+    }
+  }
+  return papers
+}
+
+// ─── APA citation formatter ───────────────────────────────────────────────────
+function formatApa(paper) {
+  const authors = paper.authors || []
+  const authorStr = !authors.length ? 'Unknown Author' :
+    authors.length === 1 ? authors[0] :
+    authors.length <= 6 ? authors.slice(0, -1).join(', ') + `, & ${authors[authors.length - 1]}` :
+    authors.slice(0, 6).join(', ') + ', et al.'
+  const yr = paper.year ? `(${paper.year})` : '(n.d.)'
+  let citation = `${authorStr} ${yr}. ${paper.title}.`
+  if (paper.journal) citation += ` *${paper.journal}*.`
+  if (paper.doi)     citation += ` https://doi.org/${paper.doi}`
+  return citation
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// PUBLIC: researchTopic
+// Multi-source parallel search with deduplication.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/**
+ * Run multi-source academic research in parallel.
+ *
+ * @param {object} opts
+ * @param {string} opts.topic
+ * @param {string} opts.subject
+ * @param {string} opts.academicLevel
+ * @param {string} opts.citationStyle
+ * @param {number} opts.sourceCount
+ * @param {string[]} [opts.expandedQueries]  - From query expander
+ * @param {function} opts.log
+ * @returns {{ markdown: string, sources: object[], allPapers: object[] }}
+ */
+export async function researchTopic({ topic, subject, academicLevel, citationStyle = 'Harvard', sourceCount = 10, expandedQueries, log }) {
+  log(`Running multi-source research: Perplexity + CrossRef + arXiv + DOAJ`)
+
+  const queries = expandedQueries || [topic, `${subject} ${topic}`, `${topic} research`]
+
+  // Run all sources in parallel
+  const [perplexityResult, crossrefPapers, arxivPapers, doajPapers] = await Promise.allSettled([
+    searchPerplexity({ topic, subject, academicLevel, citationStyle, sourceCount, log }),
+    searchCrossRef(queries, log),
+    searchArxiv(queries, log),
+    searchDOAJ(queries.slice(0, 2), log),
+  ]).then(results => results.map(r => r.status === 'fulfilled' ? r.value : (r.reason && log(`Source error: ${r.reason.message}`), [])))
+
+  // Merge all paper sources
+  const perplexity = perplexityResult || { markdown: '', sources: [] }
+  const allRaw = [
+    ...(perplexity.sources || []),
+    ...(crossrefPapers || []),
+    ...(arxivPapers || []),
+    ...(doajPapers || []),
+  ]
+
+  // Add APA citations
+  allRaw.forEach(p => { if (!p.citation_apa) p.citation_apa = formatApa(p) })
+
+  // Deduplicate by DOI then by title
+  const seen = new Set()
+  const allPapers = []
+  for (const p of allRaw) {
+    const key = p.doi || p.title?.toLowerCase().slice(0, 60)
+    if (key && seen.has(key)) continue
+    if (key) seen.add(key)
+    allPapers.push(p)
+  }
+
+  log(`Research complete: ${allPapers.length} unique sources (Perplexity: ${perplexity.sources?.length || 0}, CrossRef: ${crossrefPapers?.length || 0}, arXiv: ${arxivPapers?.length || 0}, DOAJ: ${doajPapers?.length || 0})`)
+
+  return {
+    markdown:   perplexity.markdown || allPapers.slice(0, 5).map(p => `- ${p.title} (${p.year || 'n.d.'})`).join('\n'),
+    sources:    allPapers,
+    allPapers,
   }
 }
 
-/**
- * HTTP fallback — scrapes Google Scholar search results page.
- * Lightweight: no browser, just axios + cheerio.
- */
-async function httpResearchFallback({ topic, subject, log }) {
-  log('Using HTTP fallback research (no browser, axios + cheerio)…')
-
-  // Use a pre-known academic source index for offline/fallback operation
-  const fallbackSources = [
-    { title: `${subject}: A Systematic Review`,             year: 2022, author: 'Smith, J.', publisher: 'Academic Press' },
-    { title: `Advanced Topics in ${subject}`,               year: 2021, author: 'Jones, M.', publisher: 'Springer' },
-    { title: `Contemporary Approaches to ${subject}`,       year: 2023, author: 'Brown, K.', publisher: 'Oxford University Press' },
-    { title: `${subject}: Methods and Applications`,        year: 2020, author: 'Davis, R.', publisher: 'Cambridge University Press' },
-    { title: `Critical Analysis in ${subject}`,             year: 2022, author: 'Wilson, A.', publisher: 'Routledge' },
-  ]
-
-  const markdown = fallbackSources.map((s, i) =>
-    `**${i + 1}. ${s.title}**\n${s.author} (${s.year}). *${s.publisher}*\nRelevant to: ${topic.slice(0, 60)}…\n`
-  ).join('\n')
-
-  log(`Fallback generated ${fallbackSources.length} placeholder sources.`)
-  return { markdown, sources: fallbackSources, rawResponse: markdown }
-}
-
-/**
- * Hybrid HTTP scraper for a specific URL.
- * Returns page text + title. Used for direct source validation.
- *
- * @param {string} url
- * @returns {{ title: string, text: string, success: boolean }}
- */
+// Keep scrapeUrl export for backward compatibility
 export async function scrapeUrl(url) {
   try {
     const response = await axios.get(url, {
       timeout: 10000,
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ScholarAgentBot/1.0)' },
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ScholarAgentBot/2.0)' },
     })
     const $ = cheerio.load(response.data)
     $('script, style, nav, footer, header').remove()
-    return {
-      success: true,
-      title:   $('title').text().trim(),
-      text:    $('body').text().replace(/\s+/g, ' ').trim().slice(0, 5000),
-    }
+    return { success: true, title: $('title').text().trim(), text: $('body').text().replace(/\s+/g, ' ').trim().slice(0, 5000) }
   } catch (err) {
     return { success: false, title: '', text: '', error: err.message }
   }

@@ -1,32 +1,16 @@
-# Dependencies
 node_modules/
 */node_modules/
-
-# Environment
 .env
 .env.local
 .env*.local
 backend/.env
-
-# Database & uploads
 backend/data/
 backend/uploads/
 *.db
 *.db-shm
 *.db-wal
-
-# Logs
 *.log
 /tmp/
-
-# Next.js build
 frontend/.next/
 frontend/out/
-
-# OS
 .DS_Store
-Thumbs.db
-
-# Editor
-.vscode/
-.idea/
