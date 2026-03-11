@@ -1,0 +1,202 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ─── Design Tokens ─────────────────────────────────────────────── */
+:root {
+  --color-ivory:     #FDFBF7;
+  --color-sand:      #EDE8DF;
+  --color-cream:     #F5F0E8;
+  --color-parchment: #E8DFD0;
+  --color-warmgray:  #9B8E82;
+  --color-charcoal:  #1A1A18;
+  --color-deep:      #2C2C2A;
+  --color-gold:      #C4A882;
+  --color-border:    #DDD8CF;
+  --color-olive:     #6B7C5C;
+  --color-rust:      #9B4B3A;
+}
+
+/* ─── Base ───────────────────────────────────────────────────────── */
+html {
+  scroll-behavior: smooth;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  background-color: var(--color-ivory);
+  color: var(--color-charcoal);
+}
+
+::selection {
+  background-color: var(--color-gold);
+  color: var(--color-charcoal);
+}
+
+/* ─── Scrollbar ──────────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: var(--color-ivory); }
+::-webkit-scrollbar-thumb { background: var(--color-gold); border-radius: 2px; }
+
+/* ─── Focus ──────────────────────────────────────────────────────── */
+*:focus-visible {
+  outline: 1.5px solid var(--color-gold);
+  outline-offset: 2px;
+}
+
+input:focus, textarea:focus, select:focus {
+  border-color: var(--color-gold) !important;
+  box-shadow: 0 0 0 3px rgba(196, 168, 130, 0.15) !important;
+}
+
+/* ─── Utility Classes ────────────────────────────────────────────── */
+@layer components {
+
+  /* Typography */
+  .font-display {
+    font-family: var(--font-cormorant), 'Cormorant Garamond', Georgia, serif;
+  }
+
+  /* Layout */
+  .container-custom {
+    max-width: 1280px;
+    margin-left: auto;
+    margin-right: auto;
+    padding-left: 1.5rem;
+    padding-right: 1.5rem;
+  }
+
+  .section-padding {
+    padding-top: 6rem;
+    padding-bottom: 6rem;
+  }
+
+  /* Buttons */
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2
+           bg-charcoal text-ivory px-8 py-3.5
+           text-sm tracking-widest uppercase font-sans
+           border border-charcoal
+           transition-all duration-300
+           hover:bg-deep hover:border-deep;
+  }
+
+  .btn-outline {
+    @apply inline-flex items-center justify-center gap-2
+           bg-transparent text-charcoal px-8 py-3.5
+           text-sm tracking-widest uppercase font-sans
+           border border-charcoal
+           transition-all duration-300
+           hover:bg-charcoal hover:text-ivory;
+  }
+
+  .btn-gold {
+    @apply inline-flex items-center justify-center gap-2
+           bg-gold text-charcoal px-8 py-3.5
+           text-sm tracking-widest uppercase font-sans
+           border border-gold
+           transition-all duration-300
+           hover:bg-goldDark hover:border-goldDark;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center gap-2
+           text-warmgray text-sm tracking-wider
+           transition-colors duration-200
+           hover:text-charcoal;
+  }
+
+  /* Cards */
+  .card {
+    @apply bg-cream border border-border p-8
+           transition-all duration-300;
+  }
+
+  .card-hover {
+    @apply hover:-translate-y-0.5 hover:shadow-sm hover:border-gold/40
+           transition-all duration-300;
+  }
+
+  /* Form inputs */
+  .input-luxury {
+    @apply w-full bg-ivory border border-border
+           px-4 py-3 text-sm text-charcoal
+           placeholder:text-warmgray/60
+           transition-all duration-200
+           focus:outline-none;
+  }
+
+  .label-luxury {
+    @apply block text-xs tracking-widest uppercase text-warmgray mb-2;
+  }
+
+  /* Status badges */
+  .badge {
+    @apply inline-flex items-center gap-1.5 px-3 py-1
+           text-xs tracking-wider uppercase;
+  }
+
+  .badge-active   { @apply bg-olive/10 text-olive border border-olive/20; }
+  .badge-pending  { @apply bg-amber/10 text-amber border border-amber/20; }
+  .badge-error    { @apply bg-rust/10 text-rust border border-rust/20; }
+  .badge-info     { @apply bg-slate/10 text-slate border border-slate/20; }
+  .badge-neutral  { @apply bg-sand text-warmgray border border-border; }
+
+  /* Pipeline step */
+  .pipeline-step {
+    @apply flex items-start gap-4 p-5 border border-border
+           transition-all duration-300;
+  }
+
+  .pipeline-step.active  { @apply border-gold/40 bg-cream; }
+  .pipeline-step.done    { @apply border-olive/30 bg-olive/5; }
+  .pipeline-step.failed  { @apply border-rust/30 bg-rust/5; }
+}
+
+/* ─── Prose Override (journal aesthetic) ────────────────────────── */
+.prose-luxury h2 {
+  font-family: var(--font-cormorant), serif;
+  font-size: 1.75rem;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--color-charcoal);
+  margin-bottom: 0.75rem;
+}
+
+.prose-luxury p {
+  color: var(--color-warmgray);
+  line-height: 1.8;
+}
+
+/* ─── Carousel ───────────────────────────────────────────────────── */
+.carousel-track {
+  animation: scrollLeft 40s linear infinite;
+  display: flex;
+  width: max-content;
+}
+.carousel-track:hover { animation-play-state: paused; }
+
+/* ─── Divider ornament ───────────────────────────────────────────── */
+.ornament {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  color: var(--color-gold);
+}
+.ornament::before,
+.ornament::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--color-border);
+}
+
+/* ─── Progress bar ───────────────────────────────────────────────── */
+@keyframes progress-pulse {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0.5; }
+}
+.progress-running {
+  animation: progress-pulse 1.5s ease-in-out infinite;
+}
