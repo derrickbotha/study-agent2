@@ -1,0 +1,36 @@
+# Git
+.git
+.gitignore
+
+# Node modules (rebuilt inside container)
+node_modules
+backend/node_modules
+frontend/node_modules
+
+# Next.js build artifacts (rebuilt inside container)
+frontend/.next
+frontend/.next/cache
+
+# Local data (mounted as volumes in docker-compose)
+backend/data
+backend/uploads
+
+# Logs
+*.log
+/tmp
+
+# Dev files
+.env
+.env.local
+.env.*.local
+backend/.env
+
+# Editor
+.vscode
+.idea
+*.swp
+
+# Docs / extras
+README.md
+AGENT_GUIDE.md
+New folder

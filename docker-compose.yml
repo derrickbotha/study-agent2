@@ -1,0 +1,111 @@
+version: '3.9'
+
+services:
+
+  # ─── Redis ───────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    command: redis-server --save 60 1 --loglevel warning
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Backend API ─────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    command: node backend/server.js
+    ports:
+      - "8002:8002"
+    environment:
+      NODE_ENV: production
+      PORT: 8002
+      JWT_SECRET: ${JWT_SECRET}
+      REDIS_URL: redis://redis:6379
+      DB_PATH: /app/backend/data/scholar.db
+      UPLOADS_DIR: /app/backend/uploads
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8002}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3001}
+      PERPLEXITY_API_KEY: ${PERPLEXITY_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      MAX_DEPOSIT: ${MAX_DEPOSIT:-10000}
+    volumes:
+      - db_data:/app/backend/data
+      - uploads:/app/backend/uploads
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ─── Agent Worker ─────────────────────────────────────────────────
+  worker:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    command: node backend/workers/agentWorker.js
+    environment:
+      NODE_ENV: production
+      JWT_SECRET: ${JWT_SECRET}
+      REDIS_URL: redis://redis:6379
+      DB_PATH: /app/backend/data/scholar.db
+      UPLOADS_DIR: /app/backend/uploads
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8002}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-3}
+      PERPLEXITY_API_KEY: ${PERPLEXITY_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+    volumes:
+      - db_data:/app/backend/data
+      - uploads:/app/backend/uploads
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+  # ─── Frontend ─────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: .
+      target: runtime
+      args:
+        NEXT_PUBLIC_BACKEND_URL: ${PUBLIC_URL:-http://localhost:8002}
+    restart: unless-stopped
+    command: sh -c "cd frontend && npm start"
+    ports:
+      - "3001:3001"
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_BACKEND_URL: ${PUBLIC_URL:-http://localhost:8002}
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  redis_data:
+  db_data:
+  uploads:

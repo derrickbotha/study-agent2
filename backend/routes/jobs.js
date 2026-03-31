@@ -1,10 +1,18 @@
-import { Router }       from 'express'
-import { v4 as uuid }   from 'uuid'
-import { getDb }        from '../db/database.js'
-import { requireAuth }  from '../middleware/auth.js'
+import { Router }        from 'express'
+import { v4 as uuid }    from 'uuid'
+import { getDb }         from '../db/database.js'
+import { requireAuth }   from '../middleware/auth.js'
 import { enqueueAgentJob } from '../queue/queue.js'
 
 const router = Router()
+
+const MAX_TITLE  = 300
+const MAX_DESC   = 20_000
+const MAX_PRICE  = 10_000
+const VALID_LEVELS  = ['High School', 'Undergraduate', 'Masters', 'PhD', 'Professional']
+const VALID_STYLES  = ['Harvard', 'APA', 'MLA', 'Chicago', 'Vancouver', 'IEEE']
+
+function validateUrl(u) { try { return !!new URL(u) } catch { return false } }
 
 // POST /jobs — Create a new job
 router.post('/', requireAuth, async (req, res) => {
@@ -16,8 +24,39 @@ router.post('/', requireAuth, async (req, res) => {
     lms_enabled, lms_url, lms_username, lms_password, lms_assign_id,
   } = req.body
 
-  if (!title || !description || !proposed_price || !deadline) {
-    return res.status(400).json({ status: 'error', message: 'title, description, proposed_price, deadline are required.' })
+  // Required fields
+  if (!title?.trim())       return res.status(400).json({ status: 'error', message: 'title is required.' })
+  if (!description?.trim()) return res.status(400).json({ status: 'error', message: 'description is required.' })
+  if (!proposed_price)      return res.status(400).json({ status: 'error', message: 'proposed_price is required.' })
+  if (!deadline)            return res.status(400).json({ status: 'error', message: 'deadline is required.' })
+
+  // Length / range guards
+  if (title.length > MAX_TITLE)
+    return res.status(400).json({ status: 'error', message: `title max ${MAX_TITLE} chars.` })
+  if (description.length > MAX_DESC)
+    return res.status(400).json({ status: 'error', message: `description max ${MAX_DESC} chars.` })
+
+  const price = parseFloat(proposed_price)
+  if (isNaN(price) || price <= 0 || price > MAX_PRICE)
+    return res.status(400).json({ status: 'error', message: `proposed_price must be 1–${MAX_PRICE}.` })
+
+  const dl = new Date(deadline)
+  if (isNaN(dl.getTime()) || dl < new Date())
+    return res.status(400).json({ status: 'error', message: 'deadline must be a future date.' })
+
+  if (academic_level && !VALID_LEVELS.includes(academic_level))
+    return res.status(400).json({ status: 'error', message: `academic_level must be one of: ${VALID_LEVELS.join(', ')}` })
+  if (citation_style && !VALID_STYLES.includes(citation_style))
+    return res.status(400).json({ status: 'error', message: `citation_style must be one of: ${VALID_STYLES.join(', ')}` })
+
+  // LMS field validation
+  if (lms_enabled) {
+    if (!lms_url || !validateUrl(lms_url))
+      return res.status(400).json({ status: 'error', message: 'lms_url must be a valid URL when lms_enabled is true.' })
+    if (!lms_username?.trim())
+      return res.status(400).json({ status: 'error', message: 'lms_username is required when lms_enabled is true.' })
+    if (!lms_password)
+      return res.status(400).json({ status: 'error', message: 'lms_password is required when lms_enabled is true.' })
   }
 
   const id = uuid()
@@ -29,59 +68,67 @@ router.post('/', requireAuth, async (req, res) => {
       lms_enabled, lms_url, lms_username, lms_password, lms_assign_id
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
-    id, req.user.id, title, description,
-    subject || null, academic_level || null,
+    id, req.user.id, title.trim(), description.trim(),
+    subject?.trim() || null, academic_level || null,
     paper_type || 'Essay', citation_style || 'Harvard',
-    proposed_price, deadline,
-    JSON.stringify(delivery_options || ['download']), notify_phone || null,
-    lms_enabled ? 1 : 0, lms_url || null, lms_username || null,
-    lms_password || null, lms_assign_id || null,
+    price, deadline,
+    JSON.stringify(Array.isArray(delivery_options) ? delivery_options : ['download']),
+    notify_phone?.trim() || null,
+    lms_enabled ? 1 : 0,
+    lms_url?.trim() || null,
+    lms_username?.trim() || null,
+    lms_password || null,
+    lms_assign_id?.trim() || null,
   )
 
   const job = db.prepare('SELECT * FROM jobs WHERE id = ?').get(id)
-
-  // Enqueue agent pipeline
   await enqueueAgentJob(id, { ...job, student_id: req.user.id })
 
-  res.json({ status: 'success', data: sanitizeJob(job) })
+  res.status(201).json({ status: 'success', data: sanitizeJob(job) })
 })
 
-// GET /jobs/mine — All jobs for current user
+// GET /jobs/mine
 router.get('/mine', requireAuth, (req, res) => {
   const db   = getDb()
-  const page = parseInt(req.query.page || '1')
-  const size = parseInt(req.query.page_size || '20')
+  const page = Math.max(1, parseInt(req.query.page || '1'))
+  const size = Math.min(100, Math.max(1, parseInt(req.query.page_size || '20')))
   const off  = (page - 1) * size
 
-  const total = db.prepare('SELECT COUNT(*) as c FROM jobs WHERE student_id = ?').get(req.user.id).c
-  const items = db.prepare('SELECT * FROM jobs WHERE student_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?')
-                  .all(req.user.id, size, off)
-                  .map(sanitizeJob)
+  const rows = db.prepare(`
+    SELECT *, COUNT(*) OVER() as _total
+    FROM jobs WHERE student_id = ?
+    ORDER BY created_at DESC LIMIT ? OFFSET ?
+  `).all(req.user.id, size, off)
 
+  const total = rows[0]?._total ?? 0
+  const items = rows.map(r => { const { _total, ...j } = r; return sanitizeJob(j) })
   res.json({ status: 'success', data: { items, total, page, page_size: size } })
 })
 
-// GET /jobs — Browse open jobs (marketplace)
+// GET /jobs — Marketplace browse
 router.get('/', requireAuth, (req, res) => {
-  const db     = getDb()
-  const { status, subject, min_price, max_price, page = 1, page_size = 20 } = req.query
-  let query    = 'SELECT * FROM jobs WHERE 1=1'
+  const db   = getDb()
+  const page = Math.max(1, parseInt(req.query.page || '1'))
+  const size = Math.min(100, Math.max(1, parseInt(req.query.page_size || '20')))
+  const off  = (page - 1) * size
+  let query  = "SELECT *, COUNT(*) OVER() as _total FROM jobs WHERE 1=1"
   const params = []
 
-  if (status)    { query += ' AND status = ?';            params.push(status) }
-  if (subject)   { query += ' AND subject LIKE ?';        params.push(`%${subject}%`) }
-  if (min_price) { query += ' AND proposed_price >= ?';   params.push(parseFloat(min_price)) }
-  if (max_price) { query += ' AND proposed_price <= ?';   params.push(parseFloat(max_price)) }
+  const { status, subject, min_price, max_price } = req.query
+  if (status && /^[a-z_]+$/.test(status))  { query += ' AND status = ?';             params.push(status) }
+  if (subject)  { query += ' AND subject LIKE ?';  params.push(`%${String(subject).slice(0, 100)}%`) }
+  const minP = parseFloat(min_price)
+  const maxP = parseFloat(max_price)
+  if (!isNaN(minP)) { query += ' AND proposed_price >= ?'; params.push(minP) }
+  if (!isNaN(maxP)) { query += ' AND proposed_price <= ?'; params.push(maxP) }
 
-  query += ` ORDER BY created_at DESC LIMIT ? OFFSET ?`
-  const size = parseInt(page_size)
-  const off  = (parseInt(page) - 1) * size
+  query += ' ORDER BY created_at DESC LIMIT ? OFFSET ?'
   params.push(size, off)
 
-  const items = db.prepare(query).all(...params).map(sanitizeJob)
-  const total = items.length
-
-  res.json({ status: 'success', data: { items, total, page: parseInt(page), page_size: size } })
+  const rows = db.prepare(query).all(...params)
+  const total = rows[0]?._total ?? 0
+  const items = rows.map(r => { const { _total, ...j } = r; return sanitizeJob(j) })
+  res.json({ status: 'success', data: { items, total, page, page_size: size } })
 })
 
 // GET /jobs/:id
@@ -92,10 +139,10 @@ router.get('/:id', requireAuth, (req, res) => {
   res.json({ status: 'success', data: sanitizeJob(job) })
 })
 
-// GET /jobs/:id/pipeline — Live pipeline progress
+// GET /jobs/:id/pipeline
 router.get('/:id/pipeline', requireAuth, (req, res) => {
-  const db    = getDb()
-  const job   = db.prepare('SELECT * FROM jobs WHERE id = ?').get(req.params.id)
+  const db  = getDb()
+  const job = db.prepare('SELECT * FROM jobs WHERE id = ?').get(req.params.id)
   if (!job) return res.status(404).json({ status: 'error', message: 'Job not found.' })
 
   const steps = db.prepare(
@@ -129,17 +176,17 @@ router.post('/:id/cancel', requireAuth, (req, res) => {
   const db  = getDb()
   const job = db.prepare('SELECT * FROM jobs WHERE id = ? AND student_id = ?').get(req.params.id, req.user.id)
   if (!job) return res.status(404).json({ status: 'error', message: 'Job not found.' })
-  if (!['queued', 'open'].includes(job.status)) {
+  if (!['queued', 'open'].includes(job.status))
     return res.status(400).json({ status: 'error', message: 'Cannot cancel a job already in progress.' })
-  }
-  db.prepare("UPDATE jobs SET status = 'cancelled', updated_at = datetime('now') WHERE id = ?").run(job.id)
+  db.prepare("UPDATE jobs SET status='cancelled', updated_at=datetime('now') WHERE id=?").run(job.id)
   res.json({ status: 'success', data: { message: 'Job cancelled.' } })
 })
 
 function sanitizeJob(job) {
-  // Never return LMS credentials to the frontend
   const { lms_password, ...safe } = job
-  return { ...safe, delivery_options: JSON.parse(safe.delivery_options || '["download"]') }
+  let delivery_options
+  try { delivery_options = JSON.parse(safe.delivery_options || '["download"]') } catch { delivery_options = ['download'] }
+  return { ...safe, delivery_options }
 }
 
 export default router

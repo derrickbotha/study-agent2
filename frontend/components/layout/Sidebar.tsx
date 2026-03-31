@@ -4,12 +4,13 @@ import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import {
   LayoutDashboard, PlusCircle, FileText, Wallet,
-  Settings, LogOut, ChevronRight, User, Briefcase,
+  Settings, LogOut, ChevronRight, User, Briefcase, MonitorCheck,
+  Network,
 } from 'lucide-react'
 
 interface StoredUser {
   id: string
-  role: 'student' | 'researcher'
+  role: 'student' | 'researcher' | 'admin'
   first_name: string
   last_name?: string
   email?: string
@@ -24,10 +25,11 @@ interface NavLink {
 }
 
 const studentLinks: NavLink[] = [
-  { label: 'Dashboard',   href: '/dashboard',  icon: LayoutDashboard },
-  { label: 'New Job',     href: '/jobs/new',   icon: PlusCircle },
-  { label: 'My Jobs',     href: '/jobs/mine',  icon: FileText },
-  { label: 'Wallet',      href: '/wallet',     icon: Wallet },
+  { label: 'Dashboard',    href: '/dashboard',  icon: LayoutDashboard },
+  { label: 'New Job',      href: '/jobs/new',   icon: PlusCircle },
+  { label: 'My Jobs',      href: '/jobs/mine',  icon: FileText },
+  { label: 'Online Tests', href: '/tests/mine', icon: MonitorCheck },
+  { label: 'Wallet',       href: '/wallet',     icon: Wallet },
 ]
 
 const researcherLinks: NavLink[] = [
@@ -36,8 +38,19 @@ const researcherLinks: NavLink[] = [
   { label: 'Wallet',      href: '/wallet',     icon: Wallet },
 ]
 
+const adminLinks: NavLink[] = [
+  { label: 'Dashboard',    href: '/dashboard',    icon: LayoutDashboard },
+  { label: 'New Job',      href: '/jobs/new',     icon: PlusCircle },
+  { label: 'My Jobs',      href: '/jobs/mine',    icon: FileText },
+  { label: 'Online Tests', href: '/tests/mine',   icon: MonitorCheck },
+  { label: 'Orchestrator', href: '/orchestrator', icon: Network },
+  { label: 'Wallet',       href: '/wallet',       icon: Wallet },
+]
+
 function getLinks(role: string): NavLink[] {
-  return role === 'researcher' ? researcherLinks : studentLinks
+  if (role === 'admin')      return adminLinks
+  if (role === 'researcher') return researcherLinks
+  return studentLinks
 }
 
 export function Sidebar({ user }: SidebarProps) {
@@ -74,7 +87,7 @@ export function Sidebar({ user }: SidebarProps) {
       {/* Role tag */}
       <div className="px-6 py-4 border-b border-white/5">
         <span className="text-[10px] tracking-widest uppercase text-gold/70">
-          {user.role === 'researcher' ? 'Researcher' : 'Student'} Portal
+          {user.role === 'admin' ? 'Admin' : user.role === 'researcher' ? 'Researcher' : 'Student'} Portal
         </span>
       </div>
 

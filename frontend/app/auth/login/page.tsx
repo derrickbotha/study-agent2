@@ -23,7 +23,6 @@ export default function LoginPage() {
     if (!password)             { setError('Password is required.'); return }
 
     setLoading(true)
-    console.log('[login] submitting:', JSON.stringify({ email, password }))
     try {
       const res = await login({ email, password })
       if (res.status !== 'success' || !res.data) throw new Error(res.message || 'Login failed.')
