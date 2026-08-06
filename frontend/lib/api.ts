@@ -375,6 +375,22 @@ export interface AgentRunSummary {
   icon?:          string
 }
 
+/** Aggregate row returned by GET /orchestrator/agents — one per distinct agent_name.
+ *  Note this is a different shape from AgentRunSummary (a single run). */
+export interface AgentHealth {
+  agent_name:      string
+  total_runs:      number
+  completed:       number
+  failed:          number
+  running:         number
+  last_run:        string | null
+  first_run:       string | null
+  avg_duration_ms: number | null
+  description?:    string
+  category?:       string
+  icon?:           string
+}
+
 export interface OrchestratorSummary {
   totals:       { total_runs: number; completed: number; failed: number; running: number; pending: number; avg_duration_ms: number | null }
   byAgent:      Array<{ agent_name: string; total: number; ok: number; err: number; avg_ms: number | null }>
@@ -387,7 +403,7 @@ export function getOrchestratorSummary() {
 }
 
 export function getOrchestratorAgents() {
-  return apiClient<AgentRunSummary[]>('/orchestrator/agents')
+  return apiClient<AgentHealth[]>('/orchestrator/agents')
 }
 
 export function getOrchestratorRuns(params?: { page?: number; agent_name?: string; status?: string; job_id?: string }) {
@@ -420,4 +436,122 @@ export function getPaymentOrders(page = 1) {
   return apiClient<{ items: PaymentOrder[]; total: number; page: number; page_size: number }>(
     `/payments/orders?page=${page}`
   )
+}
+
+// ─── Contacts, verification, preferences, consent ─────────────────
+
+export interface UserContact {
+  id:               string
+  contact_type:     'email' | 'phone'
+  label:            string
+  contact_value:    string
+  normalized_value: string
+  is_primary:       0 | 1
+  is_verified:      0 | 1
+  verified_at:      string | null
+  consent_status:   'unknown' | 'granted' | 'withdrawn' | 'not_required'
+  created_at:       string
+}
+
+export interface ContactsData {
+  contacts:     UserContact[]
+  verification: { email: boolean; phone: boolean }
+}
+
+export interface NotificationPreferences {
+  user_id:                   string
+  email_transactional:       number
+  email_research_updates:    number
+  email_marketing:           number
+  sms_transactional:         number
+  sms_security:              number
+  whatsapp_transactional:    number
+  whatsapp_research_updates: number
+  quiet_hours_enabled:       number
+  quiet_hours_start:         string | null
+  quiet_hours_end:           string | null
+  timezone:                  string
+}
+
+export interface ConsentData {
+  purposes: string[]
+  state:    Record<string, boolean>
+}
+
+export function getContacts() {
+  return apiClient<ContactsData>('/users/me/contacts')
+}
+
+export function addContact(p: { contact_type: 'email' | 'phone'; value: string; make_primary?: boolean }) {
+  return apiClient<{ id: string; alreadyExists: boolean }>('/users/me/contacts', {
+    method: 'POST', body: JSON.stringify(p),
+  })
+}
+
+export function deleteContact(contactId: string) {
+  return apiClient<{ deleted: boolean }>(`/users/me/contacts/${contactId}`, { method: 'DELETE' })
+}
+
+export function startVerification(contactId: string) {
+  return apiClient<{ sent: boolean; channel: string; expires_in_minutes: number }>(
+    '/verifications/start', { method: 'POST', body: JSON.stringify({ contact_id: contactId }) })
+}
+
+export function checkVerification(contactId: string, code: string) {
+  return apiClient<{ verified: boolean }>(
+    '/verifications/check', { method: 'POST', body: JSON.stringify({ contact_id: contactId, code }) })
+}
+
+export function getNotificationPreferences() {
+  return apiClient<NotificationPreferences>('/users/me/notification-preferences')
+}
+
+export function updateNotificationPreferences(p: Partial<Record<string, boolean | string>>) {
+  return apiClient<NotificationPreferences>('/users/me/notification-preferences', {
+    method: 'PATCH', body: JSON.stringify(p),
+  })
+}
+
+export function getConsent() {
+  return apiClient<ConsentData>('/users/me/consent')
+}
+
+export function setConsent(purpose: string, granted: boolean) {
+  return apiClient<{ state: Record<string, boolean> }>('/users/me/consent', {
+    method: 'POST', body: JSON.stringify({ purpose, granted }),
+  })
+}
+
+export function exportMyData() {
+  return apiClient<Record<string, unknown>>('/users/me/data-export')
+}
+
+export function deleteMyAccount() {
+  return apiClient<{ erased: boolean }>('/users/me/delete-account', {
+    method: 'POST', body: JSON.stringify({ confirm: 'DELETE MY ACCOUNT' }),
+  })
+}
+
+// ─── Sessions ─────────────────────────────────────────────────────
+
+export interface SessionInfo {
+  id:           string
+  user_agent:   string | null
+  ip_address:   string | null
+  created_at:   string
+  last_used_at: string | null
+  expires_at:   string
+  revoked_at:   string | null
+}
+
+export function getSessions() {
+  return apiClient<{ sessions: SessionInfo[]; current: string | null }>('/auth/sessions')
+}
+
+export function logout() {
+  return apiClient<{ logged_out: boolean }>('/auth/logout', { method: 'POST' })
+}
+
+export function logoutAll() {
+  return apiClient<{ revoked_sessions: number }>('/auth/logout-all', { method: 'POST' })
 }

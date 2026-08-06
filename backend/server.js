@@ -16,18 +16,24 @@ import walletRouter       from './routes/wallet.js'
 import accountRouter      from './routes/account.js'
 import orchestratorRouter from './routes/orchestrator.js'
 import paymentsRouter     from './routes/payments.js'
+import contactsRouter, { verificationsRouter } from './routes/contacts.js'
+import filesRouter        from './routes/files.js'
 
 // Middleware
 import { requireAuth } from './middleware/auth.js'
 
-// Init DB (creates tables on first run)
-import { getDb } from './db/database.js'
-getDb()
-
-if (!process.env.JWT_SECRET) {
-  console.error('[FATAL] JWT_SECRET env var is not set. Refusing to start.')
+// Config must be valid before anything else boots.
+import { assertConfiguration } from './config/validate.js'
+try {
+  assertConfiguration()
+} catch (err) {
+  console.error(`[FATAL] ${err.message}`)
   process.exit(1)
 }
+
+// Init DB (creates tables + runs migrations on first call)
+import { getDb } from './db/database.js'
+getDb()
 
 const __dir   = dirname(fileURLToPath(import.meta.url))
 const UPLOADS = process.env.UPLOADS_DIR || './uploads'
@@ -84,11 +90,21 @@ const authLimiter = rateLimit({
   message: { status: 'error', message: 'Too many auth attempts. Try again in 15 minutes.' },
 })
 
-// ─── Uploads: require auth, no directory listing ──────────────────
-app.use('/uploads', requireAuth, express.static(join(__dir, UPLOADS), { index: false }))
+// ─── Uploads ──────────────────────────────────────────────────────
+// Static serving was removed: requireAuth alone let ANY authenticated user
+// download ANY other user's document by guessing the filename. Downloads now
+// go through /api/v1/files/:id, which checks ownership. The static mount is
+// kept only when explicitly opted into, for local debugging.
+if (process.env.SERVE_UPLOADS_STATIC === 'true' && !IS_PROD) {
+  console.warn('[server] SERVE_UPLOADS_STATIC=true — /uploads is served without ownership checks (dev only).')
+  app.use('/uploads', requireAuth, express.static(join(__dir, UPLOADS), { index: false }))
+}
 
 // ─── API Routes ────────────────────────────────────────────────────
 app.use('/api/v1/auth',         authLimiter, authRouter)
+app.use('/api/v1/users',         contactsRouter)
+app.use('/api/v1/verifications', verificationsRouter)
+app.use('/api/v1/files',        filesRouter)
 app.use('/api/v1/jobs',         jobsRouter)
 app.use('/api/v1/tests',        testsRouter)
 app.use('/api/v1/wallet',       walletRouter)

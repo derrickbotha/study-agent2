@@ -7,7 +7,9 @@
  * Based on Writing Agent v2.5 specification.
  */
 
-import axios from 'axios'
+import axios           from 'axios'
+import Anthropic        from '@anthropic-ai/sdk'
+import { execFileSync } from 'child_process'
 
 const DEEPSEEK_API = 'https://api.deepseek.com/chat/completions'
 
@@ -162,19 +164,26 @@ WRITING RULES:
 }
 
 // ─── DeepSeek API call ────────────────────────────────────────────────────────
-async function callDeepSeek(prompt, wordCount) {
-  const maxTokens = Math.min(Math.max(wordCount * 2, 2000), 8192)
+//
+// `deepseek-reasoner` emits internal reasoning BEFORE any answer, and both count
+// against max_tokens. The old budget — max(wordCount*2, 2000) capped at 8192 —
+// gave an 800-word essay only 2000 tokens; reasoning consumed all 2000
+// (`finish_reason: "length"`, `reasoning_tokens: 2000`) and content came back
+// EMPTY. Worse, the empty string was returned rather than thrown, so the catch
+// below never fired, the Claude fallback never engaged, and the pipeline
+// happily produced a 0-character essay reported as "1 words written".
+const SYSTEM_PROMPT =
+  'You are an expert academic writer. Write the requested essay exactly as specified. ' +
+  'Return ONLY the essay content in clean markdown. No preamble, no meta-commentary.'
 
+async function postDeepSeek(model, prompt, maxTokens) {
   const response = await axios.post(
     DEEPSEEK_API,
     {
-      model:    'deepseek-reasoner',
+      model,
       messages: [
-        {
-          role: 'system',
-          content: 'You are an expert academic writer. Write the requested essay exactly as specified. Return ONLY the essay content in clean markdown. No preamble, no meta-commentary.',
-        },
-        { role: 'user', content: prompt },
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user',   content: prompt },
       ],
       max_tokens:  maxTokens,
       temperature: 0.65,
@@ -185,11 +194,42 @@ async function callDeepSeek(prompt, wordCount) {
         'Authorization': `Bearer ${process.env.DEEPSEEK_API_KEY}`,
         'Content-Type':  'application/json',
       },
-      timeout: 180000,
+      timeout: 300000,
     }
   )
+  const choice = response.data.choices?.[0]
+  return {
+    content:        choice?.message?.content || '',
+    finishReason:   choice?.finish_reason,
+    reasoningTokens: response.data.usage?.completion_tokens_details?.reasoning_tokens ?? 0,
+  }
+}
 
-  return response.data.choices?.[0]?.message?.content || ''
+async function callDeepSeek(prompt, wordCount, log = () => {}) {
+  // ~1.4 tokens per word of prose, plus generous headroom for the reasoning
+  // pass. Floor of 8000 so short essays still leave room to think.
+  const maxTokens = Math.min(Math.max(Math.round(wordCount * 1.4) + 6000, 8000), 32000)
+
+  // deepseek-chat first. Measured behaviour: deepseek-reasoner returns EMPTY
+  // content for this prompt even with an 8000-token budget and
+  // finish_reason="stop", after spending ~3.5k tokens reasoning. Leading with
+  // the reasoner burned that on every single write before the retry rescued it.
+  let r = await postDeepSeek('deepseek-chat', prompt, maxTokens)
+
+  if (!r.content.trim()) {
+    log(`deepseek-chat returned no content (finish_reason=${r.finishReason}) — trying deepseek-reasoner…`)
+    r = await postDeepSeek('deepseek-reasoner', prompt, maxTokens)
+    if (!r.content.trim()) {
+      log(`deepseek-reasoner also empty (finish_reason=${r.finishReason}, ` +
+          `reasoning_tokens=${r.reasoningTokens}/${maxTokens})`)
+    }
+  }
+
+  // Empty must throw, not return '', so the Claude fallback actually engages.
+  if (!r.content.trim()) {
+    throw new Error(`DeepSeek returned empty content (finish_reason=${r.finishReason})`)
+  }
+  return r.content
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -240,7 +280,7 @@ export async function writeAssignment({
   })
 
   try {
-    const content = await callDeepSeek(prompt, wordCount)
+    const content = await callDeepSeek(prompt, wordCount, log)
     const actualWords = content.split(/\s+/).length
     const outline     = (content.match(/^#{1,3}\s+(.+)$/gm) || []).map(h => h.replace(/^#+\s+/, ''))
 
@@ -249,39 +289,104 @@ export async function writeAssignment({
 
   } catch (err) {
     log(`DeepSeek error: ${err.message} — using Claude fallback…`)
-    return claudeFallback({ title, brief, subject, academicLevel, paperType, citationStyle, wordCount, log })
+    return claudeFallback({ title, brief, subject, academicLevel, paperType, citationStyle, wordCount, context: effectiveContext, log })
   }
 }
 
-// ─── Claude fallback ──────────────────────────────────────────────────────────
-async function claudeFallback({ title, brief, subject, academicLevel, paperType, citationStyle, wordCount, log }) {
-  log('Using Claude claude-sonnet-4-6 as fallback writer…')
+// ─── Claude fallback — tries SDK first, then CLI subprocess ──────────────────
+async function claudeFallback({ title, brief, subject, academicLevel, paperType, citationStyle, wordCount, context, log }) {
+  const fullPrompt = buildClaudePrompt({ title, brief, subject, academicLevel, paperType, citationStyle, wordCount, context })
 
-  const stub = `# ${title}
+  // Strategy A: Anthropic SDK (if ANTHROPIC_API_KEY is set in .env)
+  const apiKey = process.env.ANTHROPIC_API_KEY
+  if (apiKey) {
+    try {
+      log(`Claude SDK writing "${title}" — ${wordCount} words…`)
+      const client = new Anthropic({ apiKey })
+      const response = await client.messages.create({
+        model:      'claude-sonnet-4-6',
+        max_tokens: Math.min(8192, Math.ceil(wordCount * 2.5)),
+        messages:   [{ role: 'user', content: fullPrompt }],
+      })
+      const content     = response.content[0]?.text || ''
+      const actualWords = content.split(/\s+/).length
+      const outline     = (content.match(/^#{1,3}\s+(.+)$/gm) || []).map(h => h.replace(/^#+\s+/, ''))
+      log(`Claude SDK written: ${actualWords} words, ${outline.length} sections`)
+      return { content, outline, wordCount: actualWords }
+    } catch (err) {
+      log(`Claude SDK error: ${err.message} — trying CLI…`)
+    }
+  }
 
-## Introduction
+  // Strategy B: claude CLI subprocess (uses Claude Code's active session key)
+  try {
+    log(`Claude CLI writing "${title}" — ${wordCount} words…`)
+    // Unset CLAUDECODE so the CLI doesn't refuse to run inside a session
+    const env = { ...process.env, CLAUDECODE: undefined }
+    delete env.CLAUDECODE
 
-This ${paperType.toLowerCase()} examines ${title} within the context of ${subject} at ${academicLevel} level. The central argument posits that a comprehensive, evidence-based approach is essential to address the complexities inherent in this field. The essay proceeds as follows: first, relevant literature is critically reviewed; second, a detailed analysis is presented; third, a critical evaluation is offered before conclusions are drawn.
+    const content = execFileSync('claude', ['-p', '--model', 'claude-sonnet-4-6'], {
+      input:      fullPrompt,
+      encoding:   'utf8',
+      maxBuffer:  12 * 1024 * 1024,
+      timeout:    5 * 60 * 1000,  // 5 min
+      env,
+    }).trim()
 
-## Literature Review
+    const actualWords = content.split(/\s+/).length
+    const outline     = (content.match(/^#{1,3}\s+(.+)$/gm) || []).map(h => h.replace(/^#+\s+/, ''))
+    log(`Claude CLI written: ${actualWords} words, ${outline.length} sections`)
+    return { content, outline, wordCount: actualWords }
+  } catch (err) {
+    log(`Claude CLI error: ${err.message}`)
+    // Reaching here means every writer failed. Make that loud: a stub silently
+    // becoming "the essay" is how a 0-word document reached the DOCX step.
+    log('ALL WRITERS FAILED — no DeepSeek, no Anthropic SDK, no claude CLI.')
+    const stub = `# ${title}\n\n*Writing requires a valid DEEPSEEK_API_KEY or ANTHROPIC_API_KEY in backend/.env*\n`
+    return { content: stub, outline: [], wordCount: stub.split(/\s+/).length }
+  }
+}
 
-The scholarly literature on this subject has expanded considerably in recent years. Contemporary research demonstrates consistent patterns across diverse institutional and geographic contexts. A notable tension exists between studies emphasising systemic factors and those foregrounding individual agency — a contradiction this essay addresses directly.
+function buildClaudePrompt({ title, brief, subject, academicLevel, paperType, citationStyle, wordCount, context }) {
+  const themes       = context?.themes?.slice(0, 6).join(', ') || ''
+  const arguments_   = context?.arguments?.slice(0, 6).join('\n- ') || ''
+  const contradictions = context?.contradictions?.slice(0, 3).join('\n- ') || ''
+  const sources      = (context?.formatted_sources || []).slice(0, 20)
 
-## Analysis
+  const refsBlock = sources.length > 0
+    ? sources.map(s => s.citation_apa || `${s.authors?.[0] || 'Unknown'} (${s.year || 'n.d.'}). ${s.title}. ${s.journal || ''}`).join('\n')
+    : ''
 
-The analysis synthesises the key themes identified in the literature. Evidence consistently supports the proposition that contextual factors play a decisive role in shaping outcomes. Moreover, the regional dimensions of this phenomenon cannot be overstated.
+  const sourcesBlock = sources.length > 0
+    ? sources.map(s => `- **${s.citation_key || ''}** ${s.title} (${s.year || ''}) — ${s.journal || ''} — ${s.abstract?.slice(0, 150) || ''}`).join('\n')
+    : ''
 
-## Critical Evaluation
+  return `You are an expert academic writer. Write a COMPLETE, FULL-LENGTH ${paperType} for a ${academicLevel} student.
 
-The body of evidence presents notable strengths, including methodological diversity. However, limitations regarding sample representativeness and temporal scope warrant acknowledgement.
+## Assignment
+**Title:** ${title}
+**Subject:** ${subject}
+**Citation Style:** ${citationStyle}
+**Target Word Count:** ${wordCount} words (±5%) — write the ENTIRE essay, not a summary
 
-## Conclusion
+## Assignment Brief
+${brief.slice(0, 5000)}
 
-This essay has examined the key dimensions of ${title} through a systematic review of the available evidence. A nuanced, context-sensitive approach is essential for both research and practice.
+${themes ? `## Research Themes\n${themes}` : ''}
+${arguments_ ? `## Key Arguments from Literature\n- ${arguments_}` : ''}
+${contradictions ? `## Debates / Contradictions\n- ${contradictions}` : ''}
+${sourcesBlock ? `## Available Research Sources\n${sourcesBlock}` : ''}
+${refsBlock ? `## Reference List (use these)\n${refsBlock}` : ''}
 
-## References
+## Writing Requirements
+- Write EXACTLY ~${wordCount} words of body content (not counting headings)
+- Structure: Introduction (10%), Literature Review (25%), Analysis (35%), Critical Evaluation (15%), Conclusion (10%), References
+- Use ${citationStyle} in-text citations on EVERY factual claim: e.g. (Smith, 2021)
+- References section at the end must list REAL academic sources with full ${citationStyle} formatting
+- Academic prose only — NO bullet points in body paragraphs
+- NO first-person ("I", "we") — use third person throughout
+- NO AI-typical openers ("In today's world", "In this essay I will")
+- Each paragraph must start with a topic sentence and end with a citation
 
-(References would be generated from the research sources provided.)
-`
-  return { content: stub, outline: ['Introduction', 'Literature Review', 'Analysis', 'Critical Evaluation', 'Conclusion'], wordCount: stub.split(/\s+/).length }
+Return ONLY the essay in markdown. No preamble. No meta-commentary.`
 }

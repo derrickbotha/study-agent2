@@ -2,6 +2,12 @@
 
 > **Purpose:** This document is the authoritative reference for any AI agent (Claude, GPT, etc.) working on this codebase. Read this before making any changes.
 
+> **Read [`KNOWLEDGE_GRAPH.md`](./KNOWLEDGE_GRAPH.md) first.** It is the canonical
+> structural map — node index, import/call edges, DB writers, the full job
+> lifecycle, and the invariants that break things. This guide covers product and
+> ops; the knowledge graph covers structure and supersedes this file for any
+> structural question. Keep it updated in the same change that alters structure.
+
 ---
 
 ## 1. What This Product Is

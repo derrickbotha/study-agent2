@@ -1,5 +1,12 @@
 /** @type {import('next').NextConfig} */
-const BACKEND = process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:8002'
+// Rewrites are resolved by the Next.js *server*, so this must be reachable from
+// inside the container — in Compose that is the service name (http://api:8002),
+// not localhost, which would resolve to the frontend container itself.
+// NEXT_PUBLIC_BACKEND_URL is a browser-facing value and is the wrong default
+// here; it is kept only as a fallback for local non-Docker development.
+const BACKEND = process.env.BACKEND_INTERNAL_URL
+  || process.env.NEXT_PUBLIC_BACKEND_URL
+  || 'http://localhost:8002'
 
 const nextConfig = {
   images: {

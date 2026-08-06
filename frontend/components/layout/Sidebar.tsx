@@ -5,7 +5,7 @@ import { usePathname, useRouter } from 'next/navigation'
 import {
   LayoutDashboard, PlusCircle, FileText, Wallet,
   Settings, LogOut, ChevronRight, User, Briefcase, MonitorCheck,
-  Network,
+  Network, Bell,
 } from 'lucide-react'
 
 interface StoredUser {
@@ -30,12 +30,14 @@ const studentLinks: NavLink[] = [
   { label: 'My Jobs',      href: '/jobs/mine',  icon: FileText },
   { label: 'Online Tests', href: '/tests/mine', icon: MonitorCheck },
   { label: 'Wallet',       href: '/wallet',     icon: Wallet },
+  { label: 'Notifications', href: '/settings/notifications', icon: Bell },
 ]
 
 const researcherLinks: NavLink[] = [
   { label: 'Dashboard',   href: '/dashboard',  icon: LayoutDashboard },
   { label: 'Browse Jobs', href: '/jobs/mine',  icon: Briefcase },
   { label: 'Wallet',      href: '/wallet',     icon: Wallet },
+  { label: 'Notifications', href: '/settings/notifications', icon: Bell },
 ]
 
 const adminLinks: NavLink[] = [
@@ -45,6 +47,7 @@ const adminLinks: NavLink[] = [
   { label: 'Online Tests', href: '/tests/mine',   icon: MonitorCheck },
   { label: 'Orchestrator', href: '/orchestrator', icon: Network },
   { label: 'Wallet',       href: '/wallet',       icon: Wallet },
+  { label: 'Notifications', href: '/settings/notifications', icon: Bell },
 ]
 
 function getLinks(role: string): NavLink[] {

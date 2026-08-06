@@ -17,7 +17,7 @@ import * as cheerio from 'cheerio'
 const PERPLEXITY_API  = 'https://api.perplexity.ai/chat/completions'
 const CROSSREF_API    = 'https://api.crossref.org/works'
 const ARXIV_API       = 'https://export.arxiv.org/api/query'
-const DOAJ_API        = 'https://doaj.org/api/search/articles'
+const DOAJ_API        = 'https://doaj.org/api/v4/search/articles'
 
 // ─── Depth config by academic level ──────────────────────────────────────────
 const DEPTH_CONFIG = {
@@ -56,14 +56,20 @@ End with a complete References section.`
   const response = await axios.post(
     PERPLEXITY_API,
     {
-      model: 'llama-3.1-sonar-large-128k-online',
+      // The llama-3.1-sonar-* family was retired. Valid models are
+      // sonar | sonar-pro | sonar-deep-research | sonar-reasoning-pro.
+      // sonar-deep-research runs for minutes and would blow the timeout below.
+      model: process.env.PERPLEXITY_MODEL || 'sonar-pro',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user',   content: userPrompt },
       ],
-      max_tokens:       6000,
-      temperature:      0.2,
-      return_citations: true,
+      max_tokens:  6000,
+      temperature: 0.2,
+      // Restrict retrieval to scholarly sources rather than merely asking for
+      // them in prose. (This endpoint supports search_mode; /v1/agent does not.)
+      search_mode: 'academic',
+      web_search_options: { search_context_size: 'medium' },
     },
     {
       headers: {
@@ -74,24 +80,48 @@ End with a complete References section.`
     }
   )
 
-  const content   = response.data.choices?.[0]?.message?.content || ''
-  const citations = response.data.citations || []
+  const content = response.data.choices?.[0]?.message?.content || ''
 
-  const sources = citations.map((url, i) => ({
-    title:          `Source ${i + 1}`,
-    authors:        [],
-    year:           null,
-    journal:        '',
-    doi:            null,
-    url,
-    abstract:       '',
-    source_type:    'web',
-    access_method:  'WEB_SOURCE',
-    citation_apa:   url,
-    _source_agent:  'perplexity',
-  }))
+  // Prefer search_results (title, url, date, snippet) over the bare `citations`
+  // URL array. Emitting placeholder titles like "Source 3" with no author and
+  // no year produced fabricated bibliography entries ("Unknown Author (n.d.)"),
+  // so records without a real title are no longer synthesised at all.
+  const searchResults = response.data.search_results || []
+  const citations     = response.data.citations || []
 
+  const sources = searchResults
+    .filter(r => r?.title && r.title.trim().length > 3)
+    .map(r => ({
+      title:         r.title.trim(),
+      authors:       [],                       // unknown — never invent
+      year:          parseYear(r.date) ?? parseYear(r.last_updated),
+      journal:       '',
+      doi:           null,
+      url:           r.url || '',
+      abstract:      (r.snippet || '').slice(0, 600),
+      source_type:   'web',
+      access_method: 'WEB_SOURCE',
+      // No citation_apa: metadata is incomplete, so let the normaliser decide
+      // rather than emitting a citation string that looks authoritative.
+      citation_apa:  null,
+      _unverified:   true,
+      _source_agent: 'perplexity',
+    }))
+
+  if (searchResults.length === 0 && citations.length > 0) {
+    log(`Perplexity returned ${citations.length} bare citation URL(s) and no search_results — ` +
+        `skipping (insufficient metadata to cite).`)
+  }
+
+  log(`Perplexity: ${sources.length} source(s) with usable metadata.`)
   return { markdown: content, sources }
+}
+
+/** Pull a 4-digit year out of an ISO or MM/DD/YYYY date string. */
+function parseYear(date) {
+  if (!date) return null
+  const m = String(date).match(/\b(19|20)\d{2}\b/)
+  return m ? parseInt(m[0], 10) : null
 }
 
 // ─── CrossRef search ──────────────────────────────────────────────────────────
@@ -103,7 +133,7 @@ async function searchCrossRef(queries, log) {
         params: {
           query,
           rows:   10,
-          select: 'DOI,title,author,published-print,container-title,abstract,URL,is-referenced-by-count',
+          select: 'DOI,title,author,published-print,published-online,issued,container-title,abstract,URL,is-referenced-by-count',
           filter: 'type:journal-article',
           sort:   'relevance',
           mailto: 'agent@scholarassistant.ai',
@@ -119,7 +149,7 @@ async function searchCrossRef(queries, log) {
           return family ? (given ? `${family}, ${given[0]}.` : family) : ''
         }).filter(Boolean)
 
-        const yearData = item['published-print'] || item['published-online'] || {}
+        const yearData = item['published-print'] || item['published-online'] || item['issued'] || {}
         const year     = yearData['date-parts']?.[0]?.[0] || null
 
         papers.push({
@@ -202,8 +232,9 @@ async function searchDOAJ(queries, log) {
   const papers = []
   for (const query of queries.slice(0, 2)) {
     try {
-      const resp = await axios.get(DOAJ_API, {
-        params: { q: query, pageSize: 6 },
+      // DOAJ v4: query goes in the URL path, not as a param
+      const resp = await axios.get(`${DOAJ_API}/${encodeURIComponent(query)}`, {
+        params: { pageSize: 6 },
         timeout: 20000,
       })
 
@@ -221,7 +252,20 @@ async function searchDOAJ(queries, log) {
           if (lnk.type === 'fulltext') url = lnk.url
         }
 
-        const year = bib.year ? parseInt(bib.year) : null
+        // Try bib.year first, then parse from DOI path (e.g. doi contains volume/year info),
+        // then fall back to created_date field
+        let year = bib.year ? parseInt(bib.year) : null
+        if (!year) {
+          // Some DOAJ records have year in 'created_date' field of parent object
+          const created = r.created_date || r.last_updated || ''
+          const yearMatch = created.match(/^(\d{4})/)
+          if (yearMatch) year = parseInt(yearMatch[1])
+        }
+        if (!year && doi) {
+          // Try to extract year from ISSN-based DOI patterns (less reliable but better than nothing)
+          const doiYearMatch = doi.match(/\.(20\d{2}|19\d{2})\./)
+          if (doiYearMatch) year = parseInt(doiYearMatch[1])
+        }
         papers.push({
           title:         bib.title || 'Untitled',
           authors,

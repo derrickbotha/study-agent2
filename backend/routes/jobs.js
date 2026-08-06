@@ -9,7 +9,15 @@ const router = Router()
 const MAX_TITLE  = 300
 const MAX_DESC   = 20_000
 const MAX_PRICE  = 10_000
-const VALID_LEVELS  = ['High School', 'Undergraduate', 'Masters', 'PhD', 'Professional']
+// Must match the values the UI offers AND the keys the pipeline looks up in
+// analysisAgent.SOURCE_REQUIREMENTS / webResearcher.DEPTH_CONFIG /
+// pipeline.getRate(). The granular labels are canonical; the coarse ones are
+// kept so older clients and API callers keep working.
+const VALID_LEVELS  = [
+  'High School',
+  'Undergraduate', 'Undergraduate 1-2', 'Undergraduate 3-4',
+  'Graduate', 'Masters', 'PhD', 'Professional',
+]
 const VALID_STYLES  = ['Harvard', 'APA', 'MLA', 'Chicago', 'Vancouver', 'IEEE']
 
 function validateUrl(u) { try { return !!new URL(u) } catch { return false } }
@@ -127,22 +135,32 @@ router.get('/', requireAuth, (req, res) => {
 
   const rows = db.prepare(query).all(...params)
   const total = rows[0]?._total ?? 0
-  const items = rows.map(r => { const { _total, ...j } = r; return sanitizeJob(j) })
+  // Marketplace browse returns other users' jobs, so anything identifying or
+  // credential-adjacent is stripped unless the caller owns the row.
+  const items = rows.map(r => {
+    const { _total, ...j } = r
+    return j.student_id === req.user.id ? sanitizeJob(j) : publicJobView(j)
+  })
   res.json({ status: 'success', data: { items, total, page, page_size: size } })
 })
 
 // GET /jobs/:id
+// Owner-scoped. Previously any authenticated user could read any job by id,
+// exposing lms_url, lms_username, notify_phone and the full brief (IDOR).
 router.get('/:id', requireAuth, (req, res) => {
   const db  = getDb()
-  const job = db.prepare('SELECT * FROM jobs WHERE id = ?').get(req.params.id)
+  const job = db.prepare('SELECT * FROM jobs WHERE id = ? AND student_id = ?')
+                .get(req.params.id, req.user.id)
   if (!job) return res.status(404).json({ status: 'error', message: 'Job not found.' })
   res.json({ status: 'success', data: sanitizeJob(job) })
 })
 
 // GET /jobs/:id/pipeline
+// Owner-scoped: step `note` fields carry scraped brief text and raw log output.
 router.get('/:id/pipeline', requireAuth, (req, res) => {
   const db  = getDb()
-  const job = db.prepare('SELECT * FROM jobs WHERE id = ?').get(req.params.id)
+  const job = db.prepare('SELECT * FROM jobs WHERE id = ? AND student_id = ?')
+                .get(req.params.id, req.user.id)
   if (!job) return res.status(404).json({ status: 'error', message: 'Job not found.' })
 
   const steps = db.prepare(
@@ -182,11 +200,33 @@ router.post('/:id/cancel', requireAuth, (req, res) => {
   res.json({ status: 'success', data: { message: 'Job cancelled.' } })
 })
 
+/** Owner's own view: everything except the stored LMS password. */
 function sanitizeJob(job) {
   const { lms_password, ...safe } = job
   let delivery_options
   try { delivery_options = JSON.parse(safe.delivery_options || '["download"]') } catch { delivery_options = ['download'] }
   return { ...safe, delivery_options }
+}
+
+/**
+ * Third-party view for marketplace browse. Allowlist, not denylist — a new
+ * sensitive column added to `jobs` must be opted in here rather than leaking
+ * by default. Excludes: lms_url, lms_username, lms_password, lms_assign_id,
+ * notify_phone, download_url, submit_url, error_msg, student_id.
+ */
+function publicJobView(job) {
+  return {
+    id:             job.id,
+    title:          job.title,
+    subject:        job.subject,
+    academic_level: job.academic_level,
+    paper_type:     job.paper_type,
+    citation_style: job.citation_style,
+    proposed_price: job.proposed_price,
+    deadline:       job.deadline,
+    status:         job.status,
+    created_at:     job.created_at,
+  }
 }
 
 export default router

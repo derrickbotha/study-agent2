@@ -9,8 +9,9 @@
  * LMS Support: Moodle (primary), Canvas, Blackboard, generic fallback
  */
 
-import { chromium } from 'playwright'
+import { chromium }                         from 'playwright'
 import { getCachedKnowledge, saveKnowledge } from '../db/knowledgeGraph.js'
+import { htmlToMarkdown, htmlToText, detectMediaUrls } from './htmlToMarkdown.js'
 
 const VIEWPORT = { width: 1440, height: 900 }
 const TIMEOUT  = 45000
@@ -25,9 +26,11 @@ const INCOMPLETE_STATUSES = [
 // ─── LMS type detection ───────────────────────────────────────────────────────
 function detectLmsType(url, html) {
   const h = html.toLowerCase()
+  const u = (url || '').toLowerCase()
+  if (u.includes('mylearn.oracle.com') || h.includes('oracle-jet') || h.includes('oj-button') || u.includes('education.oracle.com')) return 'oracle'
   if (h.includes('m.cfg') || h.includes('/mod/assign/') || h.includes('moodledata') || h.includes('moodle')) return 'moodle'
-  if (h.includes('instructure.com') || h.includes('/courses/') && h.includes('canvas')) return 'canvas'
-  if (h.includes('blackboard') || url.includes('blackboard.com')) return 'blackboard'
+  if (h.includes('instructure.com') || (h.includes('/courses/') && h.includes('canvas'))) return 'canvas'
+  if (h.includes('blackboard') || u.includes('blackboard.com')) return 'blackboard'
   return 'generic'
 }
 
@@ -52,26 +55,82 @@ async function loginToLms(page, lmsUrl, lmsUsername, lmsPassword, log) {
   const passSel = '#password, input[name="password"], input[type="password"]'
   const submitSel = '#loginbtn, button[type="submit"], input[type="submit"]'
 
-  const userEl = await page.$(userSel)
-  const passEl = await page.$(passSel)
-  if (!userEl || !passEl) throw new Error('Login form not found — check LMS URL.')
+  // Locators, not page.$ ElementHandles. A handle is a snapshot of one DOM node:
+  // Moodle's login page re-renders its form after load, which detaches the node
+  // and makes .fill() throw "Element is not attached to the DOM". A locator
+  // re-resolves the selector at action time and auto-waits, so it survives the
+  // re-render.
+  const userLoc   = page.locator(userSel).first()
+  const passLoc   = page.locator(passSel).first()
+  const submitLoc = page.locator(submitSel).first()
 
-  await userEl.fill(lmsUsername)
-  await passEl.fill(lmsPassword)
+  try {
+    await userLoc.waitFor({ state: 'visible', timeout: 15000 })
+  } catch {
+    // Oracle SPA login is handled by oracleScraper.js — skip here
+    if (lmsType === 'oracle') {
+      log('Oracle LMS detected — login delegated to Oracle agent')
+      return lmsType
+    }
+    throw new Error('Login form not found — check LMS URL.')
+  }
 
-  const submitEl = await page.$(submitSel)
-  if (submitEl) await submitEl.click()
-  else await page.keyboard.press('Enter')
+  await userLoc.fill(lmsUsername)
 
-  await page.waitForTimeout(4000)
+  // Some Moodle deployments (Unicaf/VLE-UEL among them) use a staged login:
+  // the password field exists in the DOM but stays hidden until a "Continue"
+  // step reveals it. Filling a hidden field throws, so advance the stage first.
+  if (!(await passLoc.isVisible().catch(() => false))) {
+    const continueLoc = page.locator(
+      '#continuebtn, button:has-text("Continue"), input[value="Continue"], button:has-text("Next")'
+    ).first()
+    if (await continueLoc.count()) {
+      log('Staged login detected — advancing to the password step…')
+      await continueLoc.click().catch(() => {})
+    } else {
+      // No explicit button: some themes reveal it on blur/submit of the username.
+      await userLoc.press('Enter').catch(() => {})
+    }
+    await passLoc.waitFor({ state: 'visible', timeout: 15000 })
+    // The username field is often re-rendered by that step; re-fill if it emptied.
+    if (await userLoc.count()) {
+      const current = await userLoc.inputValue().catch(() => lmsUsername)
+      if (!current) await userLoc.fill(lmsUsername)
+    }
+  }
 
-  // Verify we're logged in — look for user menu or dashboard
-  const loggedIn = await page.$('.usermenu, .user-menu, #user-menu, [data-region="popover-region-messages"], .nav-user-picture, .header-user')
-  if (!loggedIn && page.url().includes('login')) {
+  await passLoc.fill(lmsPassword)
+
+  await Promise.all([
+    page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {}),
+    (await submitLoc.count()) ? submitLoc.click() : page.keyboard.press('Enter'),
+  ])
+
+  // Small buffer for JS-driven redirects / session setup
+  await page.waitForTimeout(2000)
+
+  const currentUrl = page.url()
+  const pageHtml   = await page.content()
+
+  // Detect login failure: still on a login page OR error message visible
+  const onLoginPage = currentUrl.includes('/login')
+  const hasError    = /invalid|incorrect|wrong|failed|error/i.test(
+    await page.evaluate(() =>
+      document.querySelector('.alert, .loginerrors, #loginerrormessage, .error')?.innerText || ''
+    ).catch(() => '')
+  )
+  if (onLoginPage || hasError) {
     throw new Error('LMS login failed — invalid credentials or CAPTCHA required.')
   }
 
-  log(`Login OK → ${page.url()}`)
+  // Positive confirmation: user menu present
+  const loggedIn = await page.$('.usermenu, .user-menu, #user-menu, [data-region="popover-region-messages"], .nav-user-picture, .header-user, [data-key="home"]')
+  if (!loggedIn) {
+    // Final fallback: if we're not on a login page, assume success
+    if (onLoginPage) throw new Error('LMS login failed — could not verify session.')
+  }
+
+  log(`Login OK → ${currentUrl}`)
   return lmsType
 }
 
@@ -81,19 +140,61 @@ async function getCourseUrls(page, lmsUrl, lmsType, log) {
 
   const courseUrls = new Set()
 
-  // Moodle: /my or /my/courses.php
+  // Moodle: try AJAX API first (most reliable), then fall back to page scraping
   if (lmsType === 'moodle') {
-    for (const myPath of ['/my', '/my/courses.php', '/course/index.php']) {
-      try {
-        await page.goto(`${lmsUrl}${myPath}`, { waitUntil: 'domcontentloaded', timeout: 15000 })
-        const links = await page.evaluate(() =>
-          [...document.querySelectorAll('a[href]')]
-            .map(a => a.href)
-            .filter(h => h.includes('/course/view.php'))
-        )
-        links.forEach(l => courseUrls.add(l))
-        if (courseUrls.size > 0) break
-      } catch { /* try next */ }
+    // Strategy 1: Moodle AJAX enrolled-courses API
+    try {
+      await page.goto(`${lmsUrl}/my`, { waitUntil: 'domcontentloaded', timeout: 15000 })
+      const sesskey = await page.evaluate(() => window.M?.cfg?.sesskey || '')
+      if (sesskey) {
+        const courses = await page.evaluate(async (sk) => {
+          const payload = JSON.stringify([{
+            index: 0,
+            methodname: 'core_course_get_enrolled_courses_by_timeline_classification',
+            args: { offset: 0, limit: 50, classification: 'all', sort: 'shortname' },
+          }])
+          const fd = new FormData()
+          fd.append('sesskey', sk)
+          const r = await fetch(`/lib/ajax/service.php?sesskey=${sk}&info=core_course_get_enrolled_courses_by_timeline_classification`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payload,
+          })
+          const j = await r.json()
+          return j?.[0]?.data?.courses || []
+        }, sesskey)
+
+        for (const c of courses) {
+          if (c.id) courseUrls.add(`${lmsUrl}/course/view.php?id=${c.id}`)
+        }
+        log(`AJAX: found ${courseUrls.size} enrolled course(s).`)
+      }
+    } catch (err) {
+      log(`AJAX course fetch failed: ${err.message} — falling back to DOM scan`)
+    }
+
+    // Strategy 2: DOM scan — wait for dynamic course cards to render
+    if (courseUrls.size === 0) {
+      for (const myPath of ['/my', '/my/courses.php', '/course/index.php']) {
+        try {
+          await page.goto(`${lmsUrl}${myPath}`, { waitUntil: 'domcontentloaded', timeout: 15000 })
+          // Wait for dynamic course list to render (Moodle loads via JS)
+          await page.waitForSelector('[data-region="course-content"], .coursebox, .dashboard-card', { timeout: 8000 }).catch(() => {})
+          const links = await page.evaluate(() =>
+            [...document.querySelectorAll('a[href]')]
+              .map(a => a.href)
+              .filter(h => h.includes('/course/view.php') && /[?&]id=\d+/.test(h))
+          )
+          links.forEach(l => {
+            try {
+              const u = new URL(l)
+              const id = u.searchParams.get('id')
+              if (id) courseUrls.add(`${u.origin}/course/view.php?id=${id}`)
+            } catch { courseUrls.add(l) }
+          })
+          if (courseUrls.size > 0) break
+        } catch { /* try next */ }
+      }
     }
   }
 
@@ -110,13 +211,15 @@ async function getCourseUrls(page, lmsUrl, lmsType, log) {
     } catch { /* skip */ }
   }
 
-  // Generic fallback: any link that looks like a course
+  // Generic fallback: any link that looks like a course (numeric ID only)
   if (courseUrls.size === 0) {
-    await page.goto(lmsUrl, { waitUntil: 'domcontentloaded', timeout: 15000 })
+    await page.goto(`${lmsUrl}/my`, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
     const links = await page.evaluate(() =>
       [...document.querySelectorAll('a[href]')]
         .map(a => a.href)
-        .filter(h => h.includes('/course') || h.includes('/class') || h.includes('/subject'))
+        .filter(h => /\/course\/view\.php\?.*id=\d+/.test(h) ||
+                     /\/courses\/\d+/.test(h) ||
+                     (h.includes('/course') && h.includes('id=')))
     )
     links.forEach(l => courseUrls.add(l))
   }
@@ -138,8 +241,21 @@ async function getAssignmentLinksFromCourse(page, courseUrl, lmsType, log) {
       const href = a.href
       if (seen.has(href)) return
 
-      const isMoodleActivity = href.includes('/mod/assign/') || href.includes('/mod/quiz/') ||
-                               href.includes('/mod/workshop/') || href.includes('/mod/turnitintooltwo/')
+      // Modules that can never be submitted to. This guard has to apply to
+      // EVERY branch below, not just the Moodle one: course authors routinely
+      // name a PDF "Week 1 - Submission Link For Formative Task 1", which the
+      // isGeneric text match happily accepts. Navigating to /mod/resource/ then
+      // triggers a file download instead of a page ("page.goto: Download is
+      // starting") and the item is reported as an unsubmitted assignment.
+      const NON_SUBMITTABLE = /\/mod\/(resource|url|folder|page|book|label|glossary|forum|choice|feedback|lesson|scorm|wiki|chat)\//
+      if (NON_SUBMITTABLE.test(href)) return
+
+      // /mod/assign/index.php is the *listing* of a course's assignments, not
+      // an assignment itself.
+      if (href.includes('/mod/assign/index.php')) return
+
+      // For Moodle, only target file-submittable assignment types
+      const isMoodleActivity = href.includes('/mod/assign/') || href.includes('/mod/turnitintooltwo/')
       const isCanvasAssign   = href.includes('/assignments/') || href.includes('/quizzes/')
       const isGeneric        = /assignment|task|homework|submission|quiz|assessment/i.test(a.textContent || a.href)
 
@@ -195,7 +311,12 @@ async function checkAssignmentStatus(page, url, log) {
       const hasSubmitBtn   = !!(
         document.querySelector('input[name="submitbutton"], #id_submitbutton, button[data-action="submit-assignment"]') ||
         [...document.querySelectorAll('button, input[type="submit"]')]
-          .find(b => /submit|upload|add submission/i.test(b.textContent + b.value))
+          .find(b => {
+            const txt = (b.textContent + b.value).trim().toLowerCase()
+            // "Add submission" or "Submit assignment" = unsubmitted
+            // "Edit submission" = ALREADY submitted (do NOT flag as incomplete)
+            return /\b(add submission|submit assignment|submit for grading)\b/.test(txt)
+          })
       )
 
       // Brief / instructions
@@ -229,9 +350,12 @@ async function checkAssignmentStatus(page, url, log) {
     })
 
     // Determine if assignment is incomplete
-    const isIncomplete = INCOMPLETE_STATUSES.some(s => data.statusText.includes(s)) ||
-                         data.hasSubmitBtn ||
-                         !data.statusText.includes('submitted for grading')
+    // Priority 1: explicit "submitted for grading" or "graded" → done
+    const COMPLETE_STATUSES = ['submitted for grading', 'graded', 'submission received']
+    const isExplicitlyDone = COMPLETE_STATUSES.some(s => data.statusText.includes(s))
+    // Priority 2: explicit "no submission" etc. → incomplete
+    const isExplicitlyIncomplete = INCOMPLETE_STATUSES.some(s => data.statusText.includes(s))
+    const isIncomplete = isExplicitlyIncomplete || (!isExplicitlyDone && data.hasSubmitBtn)
 
     log(`  "${data.title}" — ${isIncomplete ? 'UNSUBMITTED' : 'done'} | due: ${data.dueDate || 'unknown'}`)
 
@@ -385,122 +509,105 @@ export async function scrapeAssignment({ lmsUrl, lmsUsername, lmsPassword, lmsAs
       ? lmsAssignId
       : `${lmsUrl}/mod/assign/view.php?id=${lmsAssignId}`
 
-    log(`Deep-scraping assignment: ${assignUrl}`)
-    await page.goto(assignUrl, { waitUntil: 'networkidle', timeout: TIMEOUT })
+    // If the given URL is a course page (not an assignment), auto-find first assignment
+    let targetUrl = assignUrl
+    if (assignUrl.includes('/course/view.php') || assignUrl.includes('/course/')) {
+      log(`URL is a course page — auto-discovering first unsubmitted assignment…`)
+      await page.goto(assignUrl, { waitUntil: 'domcontentloaded', timeout: TIMEOUT })
+      const assignLinks = await page.evaluate(() =>
+        [...document.querySelectorAll('a[href]')]
+          .map(a => a.href)
+          .filter(h => h.includes('/mod/assign/view.php') || h.includes('/mod/turnitintooltwo/view.php'))
+      )
+      if (assignLinks.length === 0) throw new Error('No assignment links found on course page.')
+      // Pick first unsubmitted one
+      for (const link of assignLinks) {
+        const status = await checkAssignmentStatus(page, link, log)
+        if (status && status.isIncomplete) { targetUrl = link; break }
+      }
+      if (targetUrl === assignUrl) {
+        // All may be complete or status unknown — pick first
+        targetUrl = assignLinks[0]
+      }
+      log(`Resolved assignment URL: ${targetUrl}`)
+    }
+
+    log(`Deep-scraping assignment: ${targetUrl}`)
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: TIMEOUT })
 
     // Wait for content to settle
     await page.waitForTimeout(2000)
 
-    // ─── Full DOM analysis ─────────────────────────────────────────────────
+    // ─── Full DOM analysis — extract HTML for clean markdown conversion ───────
     const assignData = await page.evaluate(() => {
-      const body = document.body
-
-      // Title — try multiple selectors
+      // Title
       const title = (
         document.querySelector('h1.h2, h1, .page-header-headings h1, #page-header h1, .assignment-title, .activityname')?.innerText ||
         document.title || ''
       ).trim()
 
-      // Full body text
-      const fullText = body?.innerText || ''
-
-      // Assignment intro / brief
+      // Extract raw HTML of the brief — prefer the assignment intro region
       const introEl = document.querySelector(
         '.assignmentintro, .activity-description, .description, [data-region="assign-intro"], .intro, .generalbox.intro'
       )
-      const introText = introEl?.innerText?.trim() || ''
+      // Fall back to whole main region
+      const mainEl  = document.querySelector('#region-main, main, .course-content, body')
+      const introHtml = introEl?.innerHTML || mainEl?.innerHTML || document.body.innerHTML
 
-      // Submission status table — extract row by row
+      // Submission status table
       const statusRows = {}
       document.querySelectorAll('.submissionstatustable tr, [data-region="submission-status"] tr').forEach(tr => {
         const cells = tr.querySelectorAll('td, th')
-        if (cells.length >= 2) {
-          statusRows[cells[0].innerText.trim()] = cells[1].innerText.trim()
-        }
+        if (cells.length >= 2) statusRows[cells[0].innerText.trim()] = cells[1].innerText.trim()
       })
 
-      // Rubric / marking criteria
-      const rubricEl = document.querySelector(
-        '.gradingform_rubric, .rubric-criteria, [data-region="rubric"], .criteria, .markingguide'
-      )
-      const rubric = rubricEl?.innerText?.trim() || ''
+      // Rubric / marking guide
+      const rubricEl    = document.querySelector('.gradingform_rubric, .rubric-criteria, [data-region="rubric"], .criteria, .markingguide, .gradingform_guide')
+      const rubricHtml  = rubricEl?.innerHTML || ''
 
-      // Marking guide (different from rubric in Moodle)
-      const markingGuide = document.querySelector('.gradingform_guide')?.innerText?.trim() || ''
-
-      // Attached files / additional resources
+      // Attachments and doc links
       const attachments = []
       document.querySelectorAll('.attachments a, .fileupload a, [data-region="attachments"] a').forEach(a => {
-        if (a.href && !a.href.includes('javascript')) {
-          attachments.push({ href: a.href, name: a.innerText.trim() || a.href.split('/').pop() })
-        }
+        if (a.href && !a.href.includes('javascript')) attachments.push({ href: a.href, name: a.innerText.trim() || a.href.split('/').pop() })
       })
-
-      // PDF / document links anywhere on page
       const docLinks = [...document.querySelectorAll('a[href]')]
         .filter(a => /\.(pdf|doc|docx|txt|ppt|pptx)(\?|$)/i.test(a.href))
         .map(a => ({ href: a.href, name: a.innerText.trim() || a.href.split('/').pop() }))
 
-      // Due date
-      const dateMatch = fullText.match(/due\s*(?:date)?[:\s]+([^\n\r]+)/i) ||
-                        fullText.match(/deadline[:\s]+([^\n\r]+)/i) ||
-                        fullText.match(/closes?[:\s]+([^\n\r]+)/i) ||
-                        fullText.match(/submission\s+date[:\s]+([^\n\r]+)/i)
+      const fullText = document.body?.innerText || ''
 
-      // Word count requirement
-      const wordMatch = fullText.match(/(\d{3,5})\s*(?:word|words)/i) ||
-                        fullText.match(/word\s*(?:count|limit)[:\s]+(\d{3,5})/i)
-
-      // Points / marks
+      // Metadata extraction from plain text
+      const dateMatch   = fullText.match(/due\s*(?:date)?[:\s]+([^\n\r]+)/i) || fullText.match(/deadline[:\s]+([^\n\r]+)/i) || fullText.match(/closes?[:\s]+([^\n\r]+)/i)
+      const wordMatch   = fullText.match(/(\d{3,5})\s*(?:word|words)/i) || fullText.match(/word\s*(?:count|limit)[:\s]+(\d{3,5})/i)
       const pointsMatch = fullText.match(/(\d+)\s*(?:marks?|points?|grade(?:\s*out\s*of)?)/i)
+      const citMatch    = fullText.match(/\b(harvard|apa|mla|chicago|vancouver|ieee)\b/i)
 
-      // Citation style
-      const citationMatch = fullText.match(/\b(harvard|apa|mla|chicago|vancouver|ieee)\b/i)
-
-      // Submission type
-      const hasFileUpload = !!(
-        document.querySelector('input[type="file"], .filemanager, [data-fieldtype="filemanager"]') ||
-        fullText.match(/file\s*(?:submission|upload)/i)
-      )
-      const hasOnlineText = !!(
-        document.querySelector('#id_onlinetext_editor, .editor_atto, .atto_editor') ||
-        fullText.match(/online\s*text|text\s*submission/i)
-      )
-
-      // Extract all headings to understand structure
-      const headings = [...document.querySelectorAll('h1, h2, h3, h4')]
-        .map(h => ({ level: h.tagName, text: h.innerText.trim() }))
-        .slice(0, 20)
-
-      // All visible text blocks (paragraphs, list items)
-      const contentBlocks = [...document.querySelectorAll('p, li, td, .no-overflow')]
-        .map(el => el.innerText.trim())
-        .filter(t => t.length > 30)
-        .slice(0, 80)
+      const hasFileUpload = !!(document.querySelector('input[type="file"], .filemanager, [data-fieldtype="filemanager"]') || fullText.match(/file\s*(?:submission|upload)/i))
+      const hasOnlineText = !!(document.querySelector('#id_onlinetext_editor, .editor_atto, .atto_editor') || fullText.match(/online\s*text|text\s*submission/i))
+      const hasSubmitBtn  = !!(document.querySelector('input[name="submitbutton"], #id_submitbutton, button[data-action="submit-assignment"]') || [...document.querySelectorAll('button, input[type="submit"]')].find(b => { const t = (b.textContent + b.value).toLowerCase(); return /\b(add submission|submit assignment|submit for grading)\b/.test(t) }))
 
       return {
-        title,
-        introText,
-        fullText: fullText.slice(0, 10000),
-        statusRows,
-        rubric: rubric || markingGuide,
+        title, introHtml, rubricHtml, statusRows,
         attachments: [...attachments, ...docLinks],
-        dueDate:     dateMatch?.[1]?.trim() || statusRows['Due date'] || statusRows['Deadline'] || '',
-        wordCount:   wordMatch ? parseInt(wordMatch[1]) : null,
-        points:      pointsMatch ? parseInt(pointsMatch[1]) : null,
-        citationStyle: citationMatch?.[1] || null,
+        dueDate:      dateMatch?.[1]?.trim() || statusRows['Due date'] || statusRows['Deadline'] || '',
+        wordCount:    wordMatch ? parseInt(wordMatch[1]) : null,
+        points:       pointsMatch ? parseInt(pointsMatch[1]) : null,
+        citationStyle: citMatch?.[1] || null,
         submissionTypes: [...(hasFileUpload ? ['file'] : []), ...(hasOnlineText ? ['online_text'] : [])],
-        headings,
-        contentBlocks,
+        hasSubmitBtn,
+        pageUrl: window.location.href,
       }
     })
 
-    // ─── Build enriched brief from all extracted content ───────────────────
+    // ─── Convert HTML → clean markdown ─────────────────────────────────────
+    const introMd  = htmlToMarkdown(assignData.introHtml,  assignData.pageUrl)
+    const rubricMd = assignData.rubricHtml ? htmlToMarkdown(assignData.rubricHtml, assignData.pageUrl) : ''
+    const mediaUrls = detectMediaUrls(assignData.introHtml)
+
     const briefParts = []
-    if (assignData.introText) briefParts.push(assignData.introText)
-    if (assignData.rubric)    briefParts.push(`\n## Marking Criteria\n${assignData.rubric}`)
-    if (assignData.contentBlocks.length) briefParts.push(assignData.contentBlocks.join('\n'))
-    const briefText = briefParts.join('\n\n') || assignData.fullText.slice(0, 6000)
+    if (introMd)  briefParts.push(introMd)
+    if (rubricMd) briefParts.push(`\n## Marking Criteria\n${rubricMd}`)
+    const briefText = briefParts.join('\n\n').slice(0, 10000)
 
     // ─── Update knowledge graph ────────────────────────────────────────────
     saveKnowledge(lmsUrl, {
@@ -513,21 +620,23 @@ export async function scrapeAssignment({ lmsUrl, lmsUsername, lmsPassword, lmsAs
 
     log(`Scraped: "${assignData.title}" | ${briefText.length} chars | due: ${assignData.dueDate || 'unknown'}`)
     if (assignData.wordCount) log(`Word count requirement: ~${assignData.wordCount} words`)
-    if (assignData.attachments.length) log(`Attachments found: ${assignData.attachments.map(a => a.name).join(', ')}`)
+    if (assignData.attachments.length) log(`Attachments: ${assignData.attachments.map(a => a.name).join(', ')}`)
+    if (mediaUrls.length) log(`Media URLs found: ${mediaUrls.map(m => `[${m.type}] ${m.url}`).join(', ')}`)
 
     return {
       title:           assignData.title,
       briefText,
-      rubric:          assignData.rubric,
+      rubric:          rubricMd,
       dueDate:         assignData.dueDate,
-      wordCount:        assignData.wordCount,
+      wordCount:       assignData.wordCount,
       points:          assignData.points,
       citationStyle:   assignData.citationStyle,
       submissionTypes: assignData.submissionTypes,
       attachments:     assignData.attachments,
       statusRows:      assignData.statusRows,
-      fullText:        assignData.fullText,
+      mediaUrls,
       fromCache:       !!cached,
+      resolvedUrl:     targetUrl,   // may differ from input if a course URL was resolved
     }
 
   } finally {
@@ -570,8 +679,28 @@ export async function submitToLms({ lmsUrl, lmsUsername, lmsPassword, lmsAssignI
     const lmsType = await loginToLms(page, lmsUrl, lmsUsername, lmsPassword, log)
 
     // Navigate to edit submission page
-    const assignUrl = lmsAssignId?.startsWith('http') ? lmsAssignId : `${lmsUrl}/mod/assign/view.php?id=${lmsAssignId}`
-    const editUrl   = assignUrl.includes('action=') ? assignUrl : `${assignUrl}&action=editsubmission`
+    let assignUrl = lmsAssignId?.startsWith('http') ? lmsAssignId : `${lmsUrl}/mod/assign/view.php?id=${lmsAssignId}`
+
+    // If given a course URL, resolve to actual assignment URL first
+    if (assignUrl.includes('/course/view.php') || assignUrl.includes('/course/')) {
+      log(`Resolving course URL to assignment URL…`)
+      await page.goto(assignUrl, { waitUntil: 'domcontentloaded', timeout: TIMEOUT })
+      const assignLinks = await page.evaluate(() =>
+        [...document.querySelectorAll('a[href]')]
+          .map(a => a.href)
+          .filter(h => h.includes('/mod/assign/view.php') || h.includes('/mod/turnitintooltwo/view.php'))
+      )
+      if (assignLinks.length > 0) {
+        assignUrl = assignLinks[0]
+        log(`Resolved assignment URL: ${assignUrl}`)
+      }
+    }
+
+    // Build editUrl cleanly — strip any existing action= param and set editsubmission
+    const [assignBase, assignQuery] = assignUrl.split('?')
+    const assignParams = new URLSearchParams(assignQuery || '')
+    assignParams.set('action', 'editsubmission')
+    const editUrl = `${assignBase}?${assignParams.toString()}`
     // For Moodle, find the "Add submission" / "Edit submission" link on the assignment view first
     await page.goto(assignUrl, { waitUntil: 'domcontentloaded', timeout: TIMEOUT })
 
@@ -630,8 +759,24 @@ export async function submitToLms({ lmsUrl, lmsUsername, lmsPassword, lmsAssignI
       const ctxId    = pageData.mcfg.contextid
       const clientId = pageData.clientId
 
+      // Detect the upload repository id dynamically
+      const repoId = await page.evaluate(async (sk) => {
+        try {
+          const fd = new FormData()
+          fd.append('action', 'list')
+          fd.append('sesskey', sk)
+          fd.append('env', 'filemanager')
+          fd.append('itemid', '0')
+          fd.append('targetpath', '/')
+          const r = await fetch('/repository/repository_ajax.php?action=list', { method: 'POST', body: fd })
+          const j = await r.json()
+          const upload = (j.repos || []).find(r => r.type === 'upload')
+          return upload?.id || 4
+        } catch { return 4 }
+      }, sesskey).catch(() => 4)
+
       if (sesskey && itemId) {
-        const uploadResult = await page.evaluate(async ({ base64, fileName, sesskey, itemId, ctxId, clientId }) => {
+        const uploadResult = await page.evaluate(async ({ base64, fileName, sesskey, itemId, ctxId, clientId, repoId }) => {
           const byteChars = atob(base64)
           const bytes     = new Uint8Array(byteChars.length)
           for (let i = 0; i < byteChars.length; i++) bytes[i] = byteChars.charCodeAt(i)
@@ -651,7 +796,7 @@ export async function submitToLms({ lmsUrl, lmsUsername, lmsPassword, lmsAssignI
           fd.append('filearea',         'draft')
           fd.append('itemid',           String(itemId))
           fd.append('filepath',         '/')
-          fd.append('repo_id',          '4')
+          fd.append('repo_id',          String(repoId))
           fd.append('repo_upload_file', blob, fileName)
           fd.append('savepath',         '/')
 
@@ -660,7 +805,7 @@ export async function submitToLms({ lmsUrl, lmsUsername, lmsPassword, lmsAssignI
             body: fd,
           })
           return { status: resp.status, body: await resp.text() }
-        }, { base64: fileBase64, fileName, sesskey, itemId, ctxId, clientId })
+        }, { base64: fileBase64, fileName, sesskey, itemId, ctxId, clientId, repoId })
 
         let uploadJson = {}
         try { uploadJson = JSON.parse(uploadResult.body || '{}') } catch { /* ignore */ }
@@ -693,7 +838,13 @@ export async function submitToLms({ lmsUrl, lmsUsername, lmsPassword, lmsAssignI
       if (attoFrame) {
         await page.evaluate((text) => {
           const el = document.querySelector('.atto_editable, [contenteditable="true"]')
-          if (el) el.innerHTML = text.replace(/\n/g, '<br>')
+          if (!el) return
+          el.innerHTML = ''
+          const lines = text.split('\n')
+          lines.forEach((line, i) => {
+            el.appendChild(document.createTextNode(line))
+            if (i < lines.length - 1) el.appendChild(document.createElement('br'))
+          })
         }, textContent.slice(0, 20000))
         log('Online text filled in Atto editor.')
       } else {
@@ -703,7 +854,12 @@ export async function submitToLms({ lmsUrl, lmsUsername, lmsPassword, lmsAssignI
           const frame = await tinyFrame.contentFrame()
           if (frame) {
             await frame.evaluate((text) => {
-              document.body.innerHTML = text.replace(/\n/g, '<br>')
+              document.body.innerHTML = ''
+              const lines = text.split('\n')
+              lines.forEach((line, i) => {
+                document.body.appendChild(document.createTextNode(line))
+                if (i < lines.length - 1) document.body.appendChild(document.createElement('br'))
+              })
             }, textContent.slice(0, 20000))
             log('Online text filled in TinyMCE.')
           }
@@ -753,16 +909,37 @@ export async function submitToLms({ lmsUrl, lmsUsername, lmsPassword, lmsAssignI
     }
 
     // ─── Verify ───────────────────────────────────────────────────────────
-    const viewUrl = assignUrl.split('&action')[0].split('?action')[0]
+    const [vBase, vQuery] = assignUrl.split('?')
+    const vParams = new URLSearchParams(vQuery || '')
+    vParams.delete('action')
+    const viewUrl = vParams.toString() ? `${vBase}?${vParams.toString()}` : vBase
     await page.goto(viewUrl, { waitUntil: 'domcontentloaded', timeout: TIMEOUT })
-    const finalText = await page.evaluate(() => document.body?.innerText || '')
-    const statusMatch = finalText.match(/Submission status\s*[\n\r\t ]+(.+)/i)
-    const lmsStatus   = statusMatch?.[1]?.trim() || (uploaded ? 'Submitted' : 'Unknown')
+    const lmsStatus = await page.evaluate(() => {
+      // Check submission status table for the actual status value (not the row label)
+      const rows = document.querySelectorAll('.submissionstatustable tr, [data-region="submission-status"] tr')
+      for (const row of rows) {
+        const cells = row.querySelectorAll('td, th')
+        if (cells.length >= 2) {
+          const label = cells[0].innerText.trim().toLowerCase()
+          if (label.includes('submission status') || label === 'status') {
+            return cells[1].innerText.trim()
+          }
+        }
+      }
+      // Fallback: look for "Submitted for grading" or "Draft (not submitted)" in page
+      const body = document.body?.innerText || ''
+      if (/submitted for grading/i.test(body)) return 'Submitted for grading'
+      if (/draft.*not submitted/i.test(body)) return 'Draft (not submitted)'
+      return null
+    }) || (uploaded ? 'Submitted' : 'Unknown')
 
     log(`Submission status: "${lmsStatus}"`)
 
-    // Screenshot
-    const screenshotPath = `/tmp/submit_${Date.now()}.png`
+    // Screenshot — save next to uploads so it persists
+    const { mkdirSync } = await import('fs')
+    const screenshotDir = process.env.UPLOADS_DIR || './uploads'
+    mkdirSync(screenshotDir, { recursive: true })
+    const screenshotPath = `${screenshotDir}/submit_${Date.now()}.png`
     await page.screenshot({ path: screenshotPath, fullPage: false })
     log(`Screenshot saved: ${screenshotPath}`)
 

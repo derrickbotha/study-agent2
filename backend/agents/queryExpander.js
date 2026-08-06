@@ -41,11 +41,14 @@ export function expandQueries(analysis) {
   }
 
   // ── OA-optimised queries ─────────────────────────────────────────────────
+  // No `site:arxiv.org`: spec §B excludes preprints, and actively seeking them
+  // produced records the normaliser then had to discard. Repository search is
+  // the Architect's job (to locate the *published* version), not this one's.
   const oaQueries = [
-    `${topic} site:arxiv.org`,
+    `${topic} systematic review`,
+    `${topic} peer reviewed journal article`,
     `${topic} open access ${startYear}`,
-    `${topic} peer reviewed`,
-    ...keywords.slice(0, 3).map(k => `${k} academic research ${startYear}`),
+    ...keywords.slice(0, 3).map(k => `${k} peer reviewed research ${startYear}`),
   ]
 
   // ── Boolean queries (Scopus format) ─────────────────────────────────────

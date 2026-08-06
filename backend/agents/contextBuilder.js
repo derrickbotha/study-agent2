@@ -10,7 +10,7 @@
  * @param {object} analysis  - Output from analyzeAssignment()
  * @returns {object} Context packet for the writing agent
  */
-export function buildContext(sources, analysis) {
+export function buildContext(sources, analysis, architect = null) {
   if (!sources?.length) return emptyContext(analysis)
 
   const keywords = (analysis.keywords || []).map(k => k.toLowerCase())
@@ -50,23 +50,16 @@ export function buildContext(sources, analysis) {
     return core ? `${p.title} (${p.year || 'n.d.'}): ${core}` : null
   }).filter(Boolean)
 
-  // ── Detect contradictions ─────────────────────────────────────────────────
-  const positiveKw = ['effective', 'improves', 'superior', 'significant', 'positive', 'benefit']
-  const negativeKw = ['ineffective', 'bias', 'risk', 'limitation', 'challenge', 'fails', 'problem']
-
-  const posPapers = keyPapers.filter(p =>
-    positiveKw.some(w => (p.abstract || '').toLowerCase().includes(w))).map(p => p.title)
-  const negPapers = keyPapers.filter(p =>
-    negativeKw.some(w => (p.abstract || '').toLowerCase().includes(w))).map(p => p.title)
-
-  const contradictions = []
-  for (let i = 0; i < Math.min(2, posPapers.length); i++) {
-    for (let j = 0; j < Math.min(2, negPapers.length); j++) {
-      if (posPapers[i] !== negPapers[j]) {
-        contradictions.push(`${posPapers[i]} (positive findings) vs ${negPapers[j]} (critical/cautionary findings)`)
-      }
-    }
-  }
+  // ── Disagreements ─────────────────────────────────────────────────────────
+  // These come from the Research Architect's evidence synthesis, which reads
+  // the literature. The previous implementation bagged words like "effective"
+  // vs "risk" in abstracts and cross-produced the titles into strings such as
+  // "X (positive findings) vs Y (critical/cautionary findings)". A single paper
+  // routinely contains both words, so the pairings were arbitrary and the
+  // "contradictions" were not contradictions. Asserting a disagreement that was
+  // never established is worse than reporting none, so there is no heuristic
+  // fallback: absent real synthesis, this stays empty.
+  const contradictions = architect?.evidence_synthesis?.areas_of_disagreement || []
 
   // ── Extract methodologies ────────────────────────────────────────────────
   const methodKw = [
@@ -98,22 +91,44 @@ export function buildContext(sources, analysis) {
       journal:       p.journal || '',
       doi:           p.doi || '',
       abstract:      (p.abstract || '').slice(0, 300),
-      citation_apa:  p.citation_apa || formatApa(p),
+      // Only fall back to a generated citation when authors and year are known.
+      // Otherwise leave it null rather than emit "Unknown Author (n.d.)".
+      citation_apa:  p.citation_apa || (p.authors?.length && p.year ? formatApa(p) : null),
       access_method: p.access_method || 'WEB_SOURCE',
+      unverified:    p._unverified === true,
+      appraisal:     p._appraisal || null,
     }
   })
+    // A source that cannot be cited must not reach the writer as if it could.
+    .filter(s => s.citation_apa !== null)
+
+  const synthesis = architect?.evidence_synthesis || null
 
   return {
     themes,
     key_papers:      formattedSources,
     arguments:       arguments_,
-    contradictions:  contradictions.slice(0, 4),
+    contradictions:  contradictions.slice(0, 6),
     methodologies:   [...methodologiesFound].slice(0, 8),
     formatted_sources: formattedSources,
     source_count:    sources.length,
     topic:           analysis.topic,
     region_focus:    analysis.region_focus || [],
     required_sources: analysis.required_sources || 15,
+
+    // ── Research Architect output (spec §H) ────────────────────────────────
+    // Null when the Architect did not run; the writer must then avoid making
+    // synthesis claims it cannot support.
+    research_question:    architect?.context_interpretation?.primary_research_question || null,
+    research_framework:   architect?.search_strategy?.research_framework || null,
+    consensus:            synthesis?.overall_consensus || null,
+    disagreement_reasons: synthesis?.possible_reasons_for_disagreement || [],
+    supported_conclusions: synthesis?.strongest_supported_conclusions || [],
+    claims_requiring_caution: synthesis?.claims_requiring_caution || [],
+    research_gaps:        synthesis?.research_gaps || [],
+    implications:         synthesis?.implications_for_the_current_work || null,
+    quality_control:      architect?.quality_control || null,
+    synthesis_available:  !!synthesis,
   }
 }
 
@@ -125,6 +140,10 @@ function emptyContext(analysis) {
     formatted_sources: [], source_count: 0,
     topic: analysis.topic || '', region_focus: analysis.region_focus || [],
     required_sources: analysis.required_sources || 15,
+    research_question: null, research_framework: null,
+    consensus: null, disagreement_reasons: [], supported_conclusions: [],
+    claims_requiring_caution: [], research_gaps: [], implications: null,
+    quality_control: null, synthesis_available: false,
   }
 }
 

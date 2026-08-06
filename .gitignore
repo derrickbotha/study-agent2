@@ -14,3 +14,4 @@ backend/uploads/
 frontend/.next/
 frontend/out/
 .DS_Store
+frontend/tsconfig.tsbuildinfo

@@ -11,7 +11,7 @@ import {
 } from 'lucide-react'
 import {
   getOrchestratorSummary, getOrchestratorAgents, getOrchestratorRuns,
-  type OrchestratorSummary, type AgentRunSummary,
+  type OrchestratorSummary, type AgentRunSummary, type AgentHealth,
 } from '@/lib/api'
 
 const ICON_MAP: Record<string, React.ElementType> = {
@@ -33,7 +33,7 @@ export default function OrchestratorPage() {
   const router = useRouter()
 
   const [summary,    setSummary]    = useState<OrchestratorSummary | null>(null)
-  const [agents,     setAgents]     = useState<AgentRunSummary[]>([])
+  const [agents,     setAgents]     = useState<AgentHealth[]>([])
   const [runs,       setRuns]       = useState<AgentRunSummary[]>([])
   const [runsTotal,  setRunsTotal]  = useState(0)
   const [page,       setPage]       = useState(1)
@@ -147,7 +147,7 @@ export default function OrchestratorPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
               {agents.map(agent => {
                 const Icon = ICON_MAP[agent.icon as string] ?? Brain
-                const health = agent.total > 0 ? Math.round((agent.completed / agent.total) * 100) : null
+                const health = agent.total_runs > 0 ? Math.round((agent.completed / agent.total_runs) * 100) : null
                 return (
                   <motion.div key={agent.agent_name} initial={{ opacity: 0 }} animate={{ opacity: 1 }}
                     className="bg-white border border-stone-100 rounded-xl p-4 shadow-sm hover:shadow-md transition-shadow">
@@ -170,13 +170,13 @@ export default function OrchestratorPage() {
                     </div>
                     <p className="text-xs text-stone-500 mb-3">{agent.description || '—'}</p>
                     <div className="flex items-center justify-between text-xs text-stone-400">
-                      <span>{agent.total ?? 0} runs</span>
+                      <span>{agent.total_runs ?? 0} runs</span>
                       {health !== null && (
                         <span className={health >= 90 ? 'text-emerald-600' : health >= 70 ? 'text-amber-600' : 'text-red-500'}>
                           {health}% success
                         </span>
                       )}
-                      <span>{fmsDuration(agent.avg_ms ?? null)} avg</span>
+                      <span>{fmsDuration(agent.avg_duration_ms ?? null)} avg</span>
                     </div>
                     {/* Health bar */}
                     {health !== null && (

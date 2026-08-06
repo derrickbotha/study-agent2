@@ -1,21 +1,19 @@
 import { Router }      from 'express'
 import bcrypt           from 'bcryptjs'
-import jwt              from 'jsonwebtoken'
 import { v4 as uuid }  from 'uuid'
 import { getDb }        from '../db/database.js'
+import { requireAuth }   from '../middleware/auth.js'
+import { createSession, rotateSession, revokeSession, revokeAllSessions, listSessions } from '../services/auth.js'
 
 const router = Router()
 
 const EMAIL_RE   = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const MAX_STR    = 200
 
-function SECRET() { return process.env.JWT_SECRET }
-
-function makeTokens(userId) {
-  const access  = jwt.sign({ sub: userId }, SECRET(), { expiresIn: '7d' })
-  const refresh = jwt.sign({ sub: userId, type: 'refresh' }, SECRET(), { expiresIn: '30d' })
-  return { access_token: access, refresh_token: refresh, token_type: 'bearer' }
-}
+const clientMeta = req => ({
+  userAgent: (req.headers['user-agent'] || '').slice(0, 300) || null,
+  ip:        req.ip || null,
+})
 
 // POST /auth/register
 router.post('/register', async (req, res) => {
@@ -68,43 +66,45 @@ router.post('/login', async (req, res) => {
   if (user.status !== 'active')
     return res.status(403).json({ status: 'error', message: 'Account suspended.' })
 
-  res.json({ status: 'success', data: makeTokens(user.id) })
+  res.json({ status: 'success', data: createSession({ userId: user.id, ...clientMeta(req) }) })
 })
 
 // GET /auth/me
-router.get('/me', (req, res) => {
-  const header = req.headers['authorization'] || ''
-  const token  = header.replace(/^Bearer\s+/, '')
-  if (!token) return res.status(401).json({ status: 'error', message: 'Authentication required.' })
-  try {
-    const payload = jwt.verify(token, SECRET())
-    const db      = getDb()
-    const user    = db.prepare(
-      'SELECT id, email, first_name, last_name, role, is_verified, created_at FROM users WHERE id = ?'
-    ).get(payload.sub)
-    if (!user) return res.status(404).json({ status: 'error', message: 'Not found.' })
-    res.json({ status: 'success', data: user })
-  } catch {
-    res.status(401).json({ status: 'error', message: 'Invalid token.' })
-  }
+router.get('/me', requireAuth, (req, res) => {
+  const user = getDb().prepare(
+    'SELECT id, email, first_name, last_name, role, is_verified, created_at FROM users WHERE id = ?'
+  ).get(req.user.id)
+  if (!user) return res.status(404).json({ status: 'error', message: 'Not found.' })
+  res.json({ status: 'success', data: user })
 })
 
-// POST /auth/refresh
+// POST /auth/refresh — rotates the refresh token; reuse kills the session
 router.post('/refresh', (req, res) => {
   const { refresh_token } = req.body
   if (!refresh_token)
     return res.status(400).json({ status: 'error', message: 'refresh_token is required.' })
-  try {
-    const payload = jwt.verify(refresh_token, SECRET())
-    if (payload.type !== 'refresh') throw new Error('Not a refresh token.')
-    // Verify user still exists and is active
-    const user = getDb().prepare('SELECT id, status FROM users WHERE id = ?').get(payload.sub)
-    if (!user || user.status !== 'active')
-      return res.status(401).json({ status: 'error', message: 'User not found or suspended.' })
-    res.json({ status: 'success', data: makeTokens(payload.sub) })
-  } catch {
-    res.status(401).json({ status: 'error', message: 'Invalid refresh token.' })
-  }
+
+  const result = rotateSession({ refreshToken: refresh_token, ...clientMeta(req) })
+  if (!result.ok)
+    return res.status(401).json({ status: 'error', message: `Refresh failed: ${result.reason}` })
+
+  res.json({ status: 'success', data: result.tokens })
 })
+
+// POST /auth/logout — revokes this session immediately
+router.post('/logout', requireAuth, (req, res) => {
+  if (req.sessionId) revokeSession(req.sessionId)
+  res.json({ status: 'success', data: { logged_out: true } })
+})
+
+// POST /auth/logout-all — sign out everywhere
+router.post('/logout-all', requireAuth, (req, res) => {
+  const count = revokeAllSessions(req.user.id)
+  res.json({ status: 'success', data: { revoked_sessions: count } })
+})
+
+// GET /auth/sessions
+router.get('/sessions', requireAuth, (req, res) =>
+  res.json({ status: 'success', data: { sessions: listSessions(req.user.id), current: req.sessionId } }))
 
 export default router

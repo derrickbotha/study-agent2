@@ -1,6 +1,13 @@
 /**
  * Orchestrator Dashboard API
  *
+ * ── READ FIRST ────────────────────────────────────────────────────
+ * Before changing anything here, consult the canonical structural map:
+ *   /home/dbm/study-agent2/KNOWLEDGE_GRAPH.md
+ * (The pipeline orchestrator itself is agents/pipeline.js.)
+ * If code and graph disagree, code wins — then update the graph.
+ * ──────────────────────────────────────────────────────────────────
+ *
  * Tracks every agent run across all pipelines.
  * Provides aggregated stats for the orchestrator UI.
  *
@@ -204,6 +211,7 @@ function agentMeta() {
     courseReader:     { description: 'Reads course materials (PDFs, web pages, DOCX)',      category: 'Ingestion',   icon: 'BookOpen' },
     analysisAgent:    { description: 'Extracts keywords, methodology & region from brief',  category: 'Analysis',    icon: 'Brain' },
     queryExpander:    { description: 'Generates diverse search query variants',             category: 'Analysis',    icon: 'Search' },
+    researchArchitect:{ description: 'PhD-level research: multi-pass search, appraisal, evidence synthesis', category: 'Research', icon: 'BookOpen' },
     webResearcher:    { description: 'Multi-source research: CrossRef, arXiv, DOAJ, Perplexity', category: 'Research', icon: 'Database' },
     sourceNormalizer: { description: 'Deduplicates & normalises citation records',          category: 'Processing',  icon: 'Filter' },
     contextBuilder:   { description: 'Scores & themes research sources for writing',        category: 'Processing',  icon: 'Layers' },

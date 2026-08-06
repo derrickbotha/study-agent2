@@ -35,6 +35,8 @@ services:
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3001}
       PERPLEXITY_API_KEY: ${PERPLEXITY_API_KEY:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ORACLE_MFA_CODE: ${ORACLE_MFA_CODE:-}
       STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
@@ -43,6 +45,14 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
       MAX_DEPOSIT: ${MAX_DEPOSIT:-10000}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+      NOTIFICATION_MODE: ${NOTIFICATION_MODE:-log}
+      EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-ScholarAgent}
+      EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-no-reply@scholaragent.local}
+      DEFAULT_PHONE_COUNTRY: ${DEFAULT_PHONE_COUNTRY:-KE}
+      REFRESH_GRACE_SECONDS: ${REFRESH_GRACE_SECONDS:-30}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      JWT_REFRESH_TTL: ${JWT_REFRESH_TTL:-30d}
     volumes:
       - db_data:/app/backend/data
       - uploads:/app/backend/uploads
@@ -70,8 +80,18 @@ services:
       UPLOADS_DIR: /app/backend/uploads
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8002}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-3}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+      NOTIFICATION_MODE: ${NOTIFICATION_MODE:-log}
+      EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-ScholarAgent}
+      EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-no-reply@scholaragent.local}
+      DEFAULT_PHONE_COUNTRY: ${DEFAULT_PHONE_COUNTRY:-KE}
+      REFRESH_GRACE_SECONDS: ${REFRESH_GRACE_SECONDS:-30}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      JWT_REFRESH_TTL: ${JWT_REFRESH_TTL:-30d}
       PERPLEXITY_API_KEY: ${PERPLEXITY_API_KEY:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ORACLE_MFA_CODE: ${ORACLE_MFA_CODE:-}
       STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
       TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
       TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
@@ -86,6 +106,10 @@ services:
         condition: service_healthy
       api:
         condition: service_healthy
+    # The worker exposes no HTTP server, so the image-level HEALTHCHECK
+    # (wget :8002/health) can never pass. Disable rather than report unhealthy.
+    healthcheck:
+      disable: true
 
   # ─── Frontend ─────────────────────────────────────────────────────
   frontend:
@@ -94,16 +118,30 @@ services:
       target: runtime
       args:
         NEXT_PUBLIC_BACKEND_URL: ${PUBLIC_URL:-http://localhost:8002}
+        # Baked into routes-manifest.json at build time; a runtime env var
+        # cannot change the rewrite destination.
+        BACKEND_INTERNAL_URL: http://api:8002
     restart: unless-stopped
     command: sh -c "cd frontend && npm start"
     ports:
       - "3001:3001"
     environment:
       NODE_ENV: production
+      # Browser-facing (baked into the client bundle at build time)
       NEXT_PUBLIC_BACKEND_URL: ${PUBLIC_URL:-http://localhost:8002}
+      # Server-side rewrite target — must resolve on the compose network
+      BACKEND_INTERNAL_URL: http://api:8002
     depends_on:
       api:
         condition: service_healthy
+    # The image-level HEALTHCHECK probes :8002 (the API). This container serves
+    # Next on :3001, so override it or the container is reported unhealthy.
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3001/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
 
 volumes:
   redis_data:

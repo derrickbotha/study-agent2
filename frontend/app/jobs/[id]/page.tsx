@@ -37,6 +37,16 @@ interface PipelineData {
   error:        string | null
 }
 
+// Rewrite backend-absolute upload URLs to use the Next.js proxy
+function proxyUploadUrl(url: string | null): string | null {
+  if (!url) return null
+  try {
+    const parsed = new URL(url)
+    if (parsed.pathname.startsWith('/uploads/')) return parsed.pathname
+  } catch {}
+  return url
+}
+
 // ─── Step icon map ─────────────────────────────────────────────────
 const STEP_ICONS: Record<string, React.ElementType> = {
   lms_scraping:        Globe,
@@ -235,7 +245,7 @@ export default function JobDetailPage() {
               </button>
             )}
             {isDone && pipeline?.download_url && (
-              <a href={pipeline.download_url}
+              <a href={proxyUploadUrl(pipeline.download_url) ?? '#'}
                  className="btn-primary text-xs py-2.5 px-5"
                  download>
                 <Download size={13} />
@@ -365,7 +375,7 @@ export default function JobDetailPage() {
             {/* Download CTA */}
             {isDone && pipeline?.download_url && (
               <a
-                href={pipeline.download_url}
+                href={proxyUploadUrl(pipeline.download_url) ?? '#'}
                 download
                 className="flex items-center justify-center gap-2 w-full
                            border border-olive/30 bg-olive/5 text-olive

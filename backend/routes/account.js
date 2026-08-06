@@ -51,6 +51,10 @@ router.post('/password', requireAuth, async (req, res) => {
 
   const hash = await bcrypt.hash(new_password, 12)
   db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, req.user.id)
+  // A password change must invalidate every other session; otherwise a
+  // compromised session survives the very action taken to stop it.
+  const revoked = revokeAllSessions(req.user.id, req.sessionId)
+  console.log(`[auth] password changed for ${req.user.id}; revoked ${revoked} other session(s)`)
   res.json({ status: 'success', data: { message: 'Password updated.' } })
 })
 
